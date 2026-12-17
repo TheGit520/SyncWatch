@@ -1,145 +1,268 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SyncWatch — synchronized local MP4</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0a0a0c">
+  <meta name="color-scheme" content="dark">
+  <title>SyncWatch</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header>
-    <h1>SyncWatch</h1>
-    <p class="sub">Watch the same local MP4 together. Use Google Meet for voice/audio.</p>
-  </header>
+  <div id="app">
+    <video id="video" playsinline preload="metadata"></video>
 
-  <main>
-    <section class="player">
-      <div class="video-wrap">
-        <video id="video" playsinline preload="metadata"></video>
-        <div id="placeholder" class="placeholder">Choose your MP4 file to begin</div>
+    <div id="subtitleOverlay" aria-live="off"></div>
+
+    <!-- Empty state -->
+    <div id="emptyState">
+      <div class="empty-content">
+        <svg class="empty-icon" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="6" y="14" width="52" height="36" rx="4"/>
+          <path d="M26 24l14 8-14 8z" fill="currentColor" stroke="none"/>
+        </svg>
+        <h1>SyncWatch</h1>
+        <p class="empty-sub">Watch the same local file together.</p>
+        <button id="pickVideoBtn" class="btn-primary">Choose a video</button>
+        <p class="empty-hint">or drop an MP4 anywhere on this page</p>
+        <p class="empty-hint tiny">Your file stays on this device. Nothing is uploaded.</p>
       </div>
-
-      <div class="controls">
-        <button id="toggleBtn" class="primary">▶ Play</button>
-        <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
-        <span id="timeLabel" class="time">00:00 / 00:00</span>
-      </div>
-
-      <div class="controls secondary">
-        <label>Rate
-          <select id="rate">
-            <option value="0.5">0.5×</option>
-            <option value="0.75">0.75×</option>
-            <option value="1" selected>1×</option>
-            <option value="1.25">1.25×</option>
-            <option value="1.5">1.5×</option>
-            <option value="2">2×</option>
-          </select>
-        </label>
-        <label>Volume
-          <input id="volume" type="range" min="0" max="1" step="0.01" value="1">
-        </label>
-        <button id="fullscreenBtn" type="button">Fullscreen</button>
-        <button id="pipBtn" type="button">PiP</button>
-      </div>
-
-      <div class="file-row">
-        <label class="file-btn">
-          Load MP4 <input id="file" type="file" accept="video/mp4,video/*" hidden>
-        </label>
-        <span id="fileName" class="file-name">No file selected</span>
-        <label class="file-btn small">
-          Subtitles (.vtt) <input id="subFile" type="file" accept=".vtt,text/vtt" hidden>
-        </label>
-      </div>
-      <p class="hint">The MP4 stays on your device. Nothing is uploaded or streamed.</p>
-    </section>
-
-    <aside class="panel">
-      <h2>Connection</h2>
-
-      <label>Transport
-        <select id="transport">
-          <option value="mqtt-direct">MQTT direct — no WebRTC (recommended in Iran)</option>
-          <option value="trystero-nostr">Trystero / Nostr — WebRTC, no setup</option>
-          <option value="trystero-mqtt">Trystero / MQTT — WebRTC signalling</option>
-          <option value="trystero-torrent">Trystero / BitTorrent trackers — WebRTC</option>
-          <option value="manual">Manual SDP — no signalling server (last resort)</option>
-        </select>
-      </label>
-
-      <label>Room code
-        <div class="row">
-          <input id="room" type="text" maxlength="24" spellcheck="false"
-                 placeholder="e.g. K7M2Q9XA" autocomplete="off">
-          <button id="genRoom" type="button">New</button>
-        </div>
-      </label>
-
-      <div class="row">
-        <button id="connectBtn" class="primary">Connect</button>
-        <button id="disconnectBtn" type="button">Disconnect</button>
-      </div>
-
-      <div id="status" class="status disconnected">Disconnected</div>
-
-      <div class="stats">
-        <div>Peer: <span id="peerState">none</span></div>
-        <div>Clock offset: <span id="offset">—</span></div>
-        <div>Drift: <span id="drift">—</span></div>
-      </div>
-
-      <div class="row">
-        <button id="resyncBtn" type="button">Resync to peer</button>
-        <button id="pushBtn" type="button">Push my state</button>
-      </div>
-
-      <details class="advanced">
-        <summary>Advanced / censorship workarounds</summary>
-
-        <label>Custom broker / relay URLs (one per line, wss:// only)
-          <textarea id="customRelays" rows="3"
-            placeholder="wss://broker.emqx.io:8084/mqtt&#10;wss://broker.hivemq.com:8001"></textarea>
-        </label>
-        <p class="hint">If empty, built-in public MQTT brokers are used for MQTT-direct. For Trystero, leaving this empty uses the strategy defaults.</p>
-
-        <label>ICE servers (JSON array)
-          <textarea id="iceServers" rows="5" spellcheck="false"></textarea>
-        </label>
-        <p class="hint">Used for WebRTC transports and manual SDP. Clear this to let Trystero use its built-in STUN list. Add your own TURN server if direct P2P fails.</p>
-
-        <label class="check">
-          <input type="checkbox" id="autoCorrect">
-          Gentle one-time correction if drift &gt; 0.75 s (experimental)
-        </label>
-      </details>
-    </aside>
-  </main>
-
-  <details id="manualPanel" class="manual-panel" hidden>
-    <summary>Manual SDP fallback — no signalling server</summary>
-    <p class="hint">Use this only if every signalling transport fails. Copy/paste the SDP through Google Meet chat. This still uses WebRTC, so a TURN server may be required on restrictive networks.</p>
-    <ol>
-      <li><b>Person A</b> clicks <em>Create offer</em>, copies the text, and sends it to Person B.</li>
-      <li><b>Person B</b> pastes it into <em>Remote SDP</em>, clicks <em>Set remote &amp; create answer</em>, and copies the answer back.</li>
-      <li><b>Person A</b> pastes the answer and clicks <em>Accept answer</em>.</li>
-    </ol>
-
-    <div class="row">
-      <button id="createOfferBtn" type="button">Create offer</button>
-      <button id="createAnswerBtn" type="button">Set remote &amp; create answer</button>
-      <button id="acceptAnswerBtn" type="button">Accept answer</button>
     </div>
 
-    <label>My SDP — copy this
-      <textarea id="localSdp" rows="6" readonly spellcheck="false"></textarea>
-    </label>
-    <label>Remote SDP — paste here
-      <textarea id="remoteSdp" rows="6" spellcheck="false"></textarea>
-    </label>
-  </details>
+    <!-- Big center play button (shown when paused & file loaded) -->
+    <button id="centerPlay" class="center-play" aria-label="Play" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+    </button>
 
-  <div id="toast" class="toast" role="status" hidden></div>
+    <!-- Top bar -->
+    <header id="topBar" class="chrome">
+      <div id="fileInfo">
+        <span id="fileName" class="file-name">No file</span>
+        <span id="fileDuration" class="file-duration"></span>
+      </div>
+      <button id="connectionPill" class="pill" type="button">
+        <span class="pill-dot"></span>
+        <span id="connectionLabel">Offline</span>
+      </button>
+    </header>
+
+    <!-- Bottom controls -->
+    <div id="controls" class="chrome">
+      <div id="seekBar" role="slider" aria-label="Seek" aria-valuemin="0" aria-valuemax="1000" tabindex="0">
+        <div id="seekTrack">
+          <div id="seekBuffered"></div>
+          <div id="seekProgress"></div>
+        </div>
+        <div id="seekHandle"></div>
+        <div id="seekPreview" hidden></div>
+      </div>
+
+      <div id="controlRow">
+        <button id="playBtn" class="icon-btn" aria-label="Play">
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z" fill="currentColor"/></svg>
+        </button>
+
+        <button id="skipBackBtn" class="text-icon-btn" aria-label="Skip back 10 seconds">−10s</button>
+        <button id="skipForwardBtn" class="text-icon-btn" aria-label="Skip forward 10 seconds">+10s</button>
+
+        <div id="timeDisplay">
+          <span id="currentTime">0:00</span>
+          <span class="sep">/</span>
+          <span id="totalTime">0:00</span>
+        </div>
+
+        <div class="spacer"></div>
+
+        <button id="muteBtn" class="icon-btn" aria-label="Mute">
+          <svg class="icon-vol" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
+            <path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <svg class="icon-mute" viewBox="0 0 24 24" aria-hidden="true" hidden>
+            <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
+            <path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume">
+
+        <select id="rateSelect" class="rate-select" aria-label="Playback rate">
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+
+        <button id="ccBtn" class="icon-btn" aria-label="Subtitles">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <text x="12" y="15.5" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" font-family="system-ui,sans-serif">CC</text>
+          </svg>
+        </button>
+
+        <button id="shortcutsBtn" class="icon-btn" aria-label="Keyboard shortcuts">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 14h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+
+        <button id="fsBtn" class="icon-btn" aria-label="Fullscreen">
+          <svg class="icon-fs" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg class="icon-fs-exit" viewBox="0 0 24 24" aria-hidden="true" hidden>
+            <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Drag overlay -->
+    <div id="dragOverlay" hidden>
+      <div class="drag-msg">Drop MP4 to load</div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- Debug panel (only with ?debug=1) -->
+    <div id="debugPanel" hidden>
+      <div><span>offset</span><b id="dbgOffset">—</b></div>
+      <div><span>drift</span><b id="dbgDrift">—</b></div>
+      <div><span>peer</span><b id="dbgPeer">—</b></div>
+      <div><span>transport</span><b id="dbgTransport">—</b></div>
+      <div><span>state</span><b id="dbgState">—</b></div>
+    </div>
+  </div>
+
+  <!-- Hidden file input -->
+  <input id="fileInput" type="file" accept="video/mp4,video/*" hidden>
+
+  <!-- Keyboard shortcuts dialog -->
+  <dialog id="shortcutsDialog" class="modal">
+    <div class="modal-head">
+      <h2>Keyboard shortcuts</h2>
+      <button class="modal-close" aria-label="Close" data-close>×</button>
+    </div>
+    <dl class="shortcuts-list">
+      <dt><kbd>Space</kbd></dt><dd>Play / pause</dd>
+      <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Skip ±5 seconds</dd>
+      <dt><kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd></dt><dd>Skip ±10 seconds</dd>
+      <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume ±10%</dd>
+      <dt><kbd>M</kbd></dt><dd>Mute / unmute</dd>
+      <dt><kbd>F</kbd></dt><dd>Fullscreen</dd>
+      <dt><kbd>C</kbd></dt><dd>Toggle subtitles</dd>
+      <dt><kbd>S</kbd></dt><dd>Resync to peer</dd>
+      <dt><kbd>?</kbd></dt><dd>Show this list</dd>
+    </dl>
+  </dialog>
+
+  <!-- Subtitles dialog -->
+  <dialog id="subtitleDialog" class="modal">
+    <div class="modal-head">
+      <h2>Subtitles</h2>
+      <button class="modal-close" aria-label="Close" data-close>×</button>
+    </div>
+
+    <div class="sub-section">
+      <button id="loadSrtBtn" class="btn-primary">Load SRT…</button>
+      <input id="srtInput" type="file" accept=".srt,text/plain" hidden>
+      <p class="sub-note" id="subStatus">No subtitles loaded.</p>
+    </div>
+
+    <div class="sub-section" id="embeddedTracksSection" hidden>
+      <h3>Embedded tracks</h3>
+      <div id="embeddedTracksList" class="sub-list"></div>
+    </div>
+
+    <div class="sub-section">
+      <h3>Timing offset <span class="sub-help">(local to this device)</span></h3>
+      <div class="offset-stepper">
+        <button id="offsetMinus" class="icon-btn" aria-label="Subtitles earlier">−0.5s</button>
+        <span id="offsetValue" class="offset-value">0.0s</span>
+        <button id="offsetPlus" class="icon-btn" aria-label="Subtitles later">+0.5s</button>
+      </div>
+    </div>
+
+    <div class="sub-section">
+      <h3>Size</h3>
+      <div class="segmented" role="group">
+        <button data-size="small">S</button>
+        <button data-size="medium" class="active">M</button>
+        <button data-size="large">L</button>
+      </div>
+    </div>
+
+    <div class="sub-section">
+      <h3>Position</h3>
+      <div class="segmented" role="group">
+        <button data-pos="bottom" class="active">Bottom</button>
+        <button data-pos="top">Top</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Connection dialog -->
+  <dialog id="connectionDialog" class="modal">
+    <div class="modal-head">
+      <h2>Connection</h2>
+      <button class="modal-close" aria-label="Close" data-close>×</button>
+    </div>
+
+    <label>Transport
+      <select id="transportSelect">
+        <option value="mqtt-direct">MQTT direct — no WebRTC (best in Iran)</option>
+        <option value="trystero-nostr">Trystero / Nostr — WebRTC, no setup</option>
+        <option value="trystero-mqtt">Trystero / MQTT — WebRTC signalling</option>
+        <option value="trystero-torrent">Trystero / BitTorrent — WebRTC</option>
+        <option value="manual">Manual SDP — no signalling (last resort)</option>
+      </select>
+    </label>
+
+    <label>Room code
+      <div class="row">
+        <input id="roomInput" type="text" maxlength="24" spellcheck="false" autocomplete="off" placeholder="e.g. K7M2Q9XA">
+        <button id="genRoomBtn" type="button" class="btn-ghost">New</button>
+      </div>
+    </label>
+
+    <div class="row">
+      <button id="connectBtn" class="btn-primary">Connect</button>
+      <button id="disconnectBtn" class="btn-ghost">Disconnect</button>
+    </div>
+
+    <details class="advanced">
+      <summary>Advanced</summary>
+      <label>Custom broker / relay URLs (one per line, wss://)
+        <textarea id="customRelays" rows="3" spellcheck="false" placeholder="wss://broker.emqx.io:8084/mqtt"></textarea>
+      </label>
+      <label>ICE servers (JSON array)
+        <textarea id="iceServers" rows="5" spellcheck="false"></textarea>
+      </label>
+    </details>
+
+    <details id="manualPanel" class="advanced" hidden>
+      <summary>Manual SDP — no signalling server</summary>
+      <p class="sub-note">Copy/paste through Google Meet chat.</p>
+      <ol class="manual-steps">
+        <li><b>A:</b> Create offer → send to B.</li>
+        <li><b>B:</b> Paste into remote, create answer → send back.</li>
+        <li><b>A:</b> Paste answer, accept.</li>
+      </ol>
+      <div class="row">
+        <button id="manualOfferBtn" type="button">Create offer</button>
+        <button id="manualAnswerBtn" type="button">Set remote & create answer</button>
+        <button id="manualAcceptBtn" type="button">Accept answer</button>
+      </div>
+      <label>My SDP <textarea id="manualLocalSdp" rows="5" readonly spellcheck="false"></textarea></label>
+      <label>Remote SDP <textarea id="manualRemoteSdp" rows="5" spellcheck="false"></textarea></label>
+    </details>
+
+    <div id="connectionStatus" class="conn-status">Disconnected</div>
+  </dialog>
 
   <script type="module" src="app.js"></script>
 </body>
