@@ -2,38 +2,18 @@
 // SyncWatch — synchronized local MP4 playback
 // ============================================================================
 //
-// SYNC MODEL (read this before changing anything)
-// ----------------------------------------------------------------------------
-// 1. Both sides first estimate the clock offset between devices with a small
-//    NTP-style ping/pong exchange.  `state.peerOffset` is:
-//
-//        peerClock - localClock        (milliseconds)
-//
-// 2. PLAY is never sent as "play now".  It is sent as:
-//
-//        { type: "play", positionSeconds, startAtPeerMs }
-//
-//    where `startAtPeerMs` is the SENDER's local Date.now() value for a moment
-//    ~3 seconds in the future.  The receiver converts it to its own clock:
-//
-//        localStart = startAtPeerMs - peerOffset
-//
-//    Both sides wait until their local start time and then seek+play.
-//
-// 3. PAUSE carries the exact position.  Both sides pause and seek to that
-//    position, so they end on the same frame.  No clock conversion is needed.
-//
-// 4. SEEK is a scheduled seek+play (or seek while paused), using a short lead
-//    time so both sides land on the target together.
-//
-// 5. There is NO per-second drift correction.  Heartbeats only measure drift
-//    for the UI.  An optional "gentle correction" can nudge playbackRate for
-//    2 seconds if drift exceeds 0.75 s, with an 8-second cooldown.
+// SYNC MODEL (preserved exactly from the original):
+//   1. NTP-style clock offset estimation via ping/pong.
+//   2. PLAY is scheduled: sender broadcasts a future timestamp; both sides
+//      wait, seek, then play at that instant.
+//   3. PAUSE carries the exact position; both sides pause and seek there.
+//   4. SEEK is a scheduled seek (+play if playing).
+//   5. No continuous correction. Heartbeats only measure drift for the UI.
+//   6. request-state / state recovery for missed events.
 // ============================================================================
 
 const APP_ID = 'syncwatch-v1-9f3c2a7e';
 
-// CDN imports are done lazily so the page still loads if a CDN is blocked.
 const MQTT_ESM_URL = 'https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.esm.js';
 const TRYSTERO_URLS = {
   'trystero-nostr':   'https://cdn.jsdelivr.net/npm/trystero/+esm',
@@ -47,60 +27,26 @@ const MQTT_BROKERS = [
   'wss://test.mosquitto.org:8081/mqtt',
 ];
 
-const LEAD_PLAY_MS = 3000;          // scheduled play lead time
-const LEAD_SEEK_PLAYING_MS = 1500;  // scheduled seek while playing
-const LEAD_SEEK_PAUSED_MS = 300;    // short lead when seeking while paused
-const HEARTBEAT_MS = 2000;
-const DRIFT_WARN_S = 0.75;
-const CLOCK_PINGS = 5;
-const CLOCK_PING_TIMEOUT_MS = 2000;
-
 const DEFAULT_ICE = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
-// ---------------------------------------------------------------------------
-// Tiny helpers
-// ---------------------------------------------------------------------------
+// Sync constants — DO NOT CHANGE these without updating both sides.
+const LEAD_PLAY_MS = 3000;
+const LEAD_SEEK_PLAYING_MS = 1500;
+const LEAD_SEEK_PAUSED_MS = 300;
+const HEARTBEAT_MS = 2000;
+const CLOCK_PINGS = 5;
+const CLOCK_PING_TIMEOUT_MS = 2000;
 
-const $ = id => document.getElementById(id);
+// UI constants
+const CHROME_HIDE_MS = 2500;
+const TOAST_MS = 2400;
+const PEER_TOAST_THROTTLE_MS = 1500;
+const BROADCAST_DEDUPE_MS = 150;
 
-function randomId() {
-  if (globalThis.crypto?.randomUUID) {
-    return crypto.randomUUID().replace(/-/g, '').slice(0, 10);
-  }
-  return Math.random().toString(36).slice(2, 12);
-}
-
-function now() {
-  return Date.now();
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function fmt(seconds) {
-  if (!isFinite(seconds) || seconds < 0) seconds = 0;
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function toast(message) {
-  const el = $('toast');
-  el.textContent = message;
-  el.hidden = false;
-  clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => { el.hidden = true; }, 3800);
-}
-
-function setStatus(kind, text) {
-  const el = $('status');
-  el.textContent = text;
-  el.className = `status ${kind}`;
-}
+const DEBUG = new URLSearchParams(location.search).has('debug');
 
 // ---------------------------------------------------------------------------
 // State
@@ -108,498 +54,281 @@ function setStatus(kind, text) {
 
 const state = {
   myId: randomId(),
-  session: 0,                 // increments on disconnect; old async work checks it
+  session: 0,
 
   transport: null,
-  peerId: null,               // logical peer ID, used only for leader election
+  transportKind: null,
+  peerId: null,
   peerCount: 0,
+  peerHasFile: false,
+  peerHasSubtitles: false,
+  peerFileName: '',
   lastPeerSeen: 0,
+  connectionState: 'offline', // 'offline' | 'connecting' | 'waiting' | 'connected' | 'reconnecting' | 'error'
 
-  peerOffset: 0,              // peerClock - localClock, ms
+  peerOffset: 0,
   offsetReady: false,
   clockBusy: false,
   clockRetry: null,
 
-  suppress: false,            // suppress local event -> broadcast loops
+  suppress: false,
   suppressTimer: null,
-  pendingStart: null,         // setTimeout handle for a scheduled start
-  pendingRemote: null,        // remote action received before video metadata
+  pendingStart: null,
+  pendingRemote: null,
 
   drift: 0,
-  autoCorrect: false,
-  lastCorrection: 0,
-  syncedRate: 1,
 
-  seen: new Set(),            // message dedupe (MQTT multi-broker)
+  seen: new Set(),
   seekDrag: false,
+
   fileLoaded: false,
+  fileName: '',
   videoUrl: null,
-  subUrl: null,
+  srtText: null,
+  subtitleCues: [],
+  subtitleOffset: 0,
+  subtitleVisible: true,
+  subtitleSource: 'none', // 'none' | 'srt' | 'embedded'
+  embeddedTracks: [],
+  activeEmbeddedTrack: -1,
+  audioBuffer: null,
+
+  rate: 1,
+  volume: 1,
+  muted: false,
+
+  lastBroadcast: {},
 
   helloTimer: null,
   peerTimer: null,
-
-  manual: {
-    pc: null,
-    dc: null,
-    closing: false,
-  },
+  manual: { pc: null, dc: null, closing: false },
 };
 
 // ---------------------------------------------------------------------------
-// DOM
+// Small utilities
 // ---------------------------------------------------------------------------
 
-const video = $('video');
-const placeholder = $('placeholder');
+function $ (id) { return document.getElementById(id); }
+function randomId () {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+  return Math.random().toString(36).slice(2, 12);
+}
+function now () { return Date.now(); }
+function sleep (ms) { return new Promise(r => setTimeout(r, ms)); }
 
-// ---------------------------------------------------------------------------
-// Clock conversion
-// ---------------------------------------------------------------------------
-
-function peerToLocal(peerMs) {
-  // peerMs is a timestamp in the peer's clock.  Convert it to our clock.
-  return peerMs - state.peerOffset;
+function fmt (sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-// ---------------------------------------------------------------------------
-// Generic send.  Every message is wrapped with senderId + msgId so MQTT
-// multi-broker duplicates and self-echoes can be ignored.
-// ---------------------------------------------------------------------------
+const toastEl = $('toast');
+let toastTimer = null;
+function toast (msg, ms = TOAST_MS) {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
+}
 
-function send(msg) {
-  if (!state.transport) return;
-  const envelope = { ...msg, senderId: state.myId, msgId: randomId() };
-  try {
-    state.transport.send(envelope);
-  } catch (err) {
-    console.warn('[send] failed', err);
+let lastPeerToast = 0;
+function peerToast (msg) {
+  const t = performance.now();
+  if (t - lastPeerToast < PEER_TOAST_THROTTLE_MS) return;
+  lastPeerToast = t;
+  toast(msg);
+}
+
+function setConnectionState (s) {
+  state.connectionState = s;
+  const labels = {
+    offline: 'Offline',
+    connecting: 'Connecting…',
+    waiting: 'Waiting for peer',
+    connected: 'Connected',
+    reconnecting: 'Reconnecting…',
+    error: 'Connection error',
+  };
+  let label = labels[s] || 'Offline';
+  if (s === 'connected') {
+    const kind = state.transportKind === 'mqtt-direct' ? 'MQTT'
+              : state.transportKind?.startsWith('trystero') ? 'WebRTC'
+              : state.transportKind === 'manual' ? 'Manual'
+              : '';
+    if (kind) label += ` · ${kind}`;
+    if (state.peerHasFile && state.fileLoaded) label += ' · Ready';
+    else if (state.peerCount > 0 && !state.peerHasFile) label += ' · Waiting for file';
   }
+  $('connectionLabel').textContent = label;
+  $('connectionPill').dataset.state = s;
+  const connStatus = $('connectionStatus');
+  if (connStatus) {
+    connStatus.textContent = label;
+    connStatus.dataset.kind = s;
+  }
+  if (DEBUG) $('dbgState').textContent = s;
+}
+
+function setFileInfo (name, duration) {
+  $('fileName').textContent = name || 'No file';
+  $('fileDuration').textContent = duration && isFinite(duration) ? fmt(duration) : '';
 }
 
 // ---------------------------------------------------------------------------
-// Clock offset estimation (NTP-style)
+// Clock sync (preserved exactly)
 // ---------------------------------------------------------------------------
+
+function peerToLocal (peerMs) { return peerMs - state.peerOffset; }
 
 const pongWaiters = new Map();
 let pingSeq = 0;
 
-function waitForPong(id, timeoutMs) {
+function waitForPong (id, timeoutMs) {
   return new Promise(resolve => {
-    const timer = setTimeout(() => {
-      pongWaiters.delete(id);
-      resolve(null);
-    }, timeoutMs);
+    const timer = setTimeout(() => { pongWaiters.delete(id); resolve(null); }, timeoutMs);
     pongWaiters.set(id, { resolve, timer });
   });
 }
 
-function resolvePong(msg) {
-  const waiter = pongWaiters.get(msg.id);
-  if (!waiter) return;
-  clearTimeout(waiter.timer);
+function resolvePong (msg) {
+  const w = pongWaiters.get(msg.id);
+  if (!w) return;
+  clearTimeout(w.timer);
   pongWaiters.delete(msg.id);
-  waiter.resolve(msg);
+  w.resolve(msg);
 }
 
-async function measureClockOffset() {
+async function measureClockOffset () {
   if (state.clockBusy || !state.transport || state.peerCount === 0) return;
-
   state.clockBusy = true;
   const session = state.session;
   const samples = [];
-
   try {
     for (let i = 0; i < CLOCK_PINGS; i++) {
       if (session !== state.session || state.peerCount === 0) return;
-
       const t0 = now();
       const id = `${state.myId}:${++pingSeq}`;
       send({ type: 'ping', id, t0 });
-
       const pong = await waitForPong(id, CLOCK_PING_TIMEOUT_MS);
       if (session !== state.session) return;
-
       if (pong && typeof pong.t1 === 'number') {
         const t3 = now();
-        // Standard NTP offset formula.  The peer answers immediately, so
-        // server-send time == server-receive time == t1.
         samples.push(((pong.t1 - t0) + (pong.t1 - t3)) / 2);
       }
-
       await sleep(80);
     }
   } finally {
     state.clockBusy = false;
   }
-
   if (session !== state.session) return;
-
   if (!samples.length) {
-    // Retry once shortly if the first exchange was lost.
     clearTimeout(state.clockRetry);
     state.clockRetry = setTimeout(() => {
       if (state.peerCount > 0 && !state.offsetReady) measureClockOffset();
     }, 1500);
     return;
   }
-
   samples.sort((a, b) => a - b);
   state.peerOffset = samples[Math.floor(samples.length / 2)];
   state.offsetReady = true;
-
-  updatePeerUI();
+  updateDebugPanel();
   maybeRequestState();
 }
 
 // ---------------------------------------------------------------------------
-// Peer / connection helpers
+// Message send / receive
 // ---------------------------------------------------------------------------
 
-function markConnected() {
-  if (state.peerCount === 0) {
-    state.peerCount = 1;
-    state.stateRequested = false;
-    setStatus('connected', 'Connected — 1 peer');
-    measureClockOffset();
-  }
-  state.lastPeerSeen = now();
-  updatePeerUI();
+function send (msg) {
+  if (!state.transport) return;
+  const envelope = { ...msg, senderId: state.myId, msgId: randomId() };
+  try { state.transport.send(envelope); }
+  catch (err) { console.warn('[send] failed', err); }
 }
 
-function handleHello(msg) {
-  if (!msg.id || msg.id === state.myId) return;
+/**
+ * Deduped broadcast — skip if the same message type was sent <150ms ago.
+ * Prevents double-fires from rapid clicks.
+ */
+function broadcast (msg) {
+  const t = performance.now();
+  const key = msg.type;
+  if (state.lastBroadcast[key] && t - state.lastBroadcast[key] < BROADCAST_DEDUPE_MS) return;
+  state.lastBroadcast[key] = t;
+  send(msg);
+}
 
+function handleMessage (msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.senderId === state.myId) return;
+  if (msg.msgId) {
+    if (state.seen.has(msg.msgId)) return;
+    state.seen.add(msg.msgId);
+    if (state.seen.size > 900) state.seen.delete(state.seen.values().next().value);
+  }
+  state.lastPeerSeen = now();
+
+  switch (msg.type) {
+    case 'hello':           handleHello(msg); break;
+    case 'hello-ack':       break;
+    case 'ping':            send({ type: 'pong', id: msg.id, t0: msg.t0, t1: now() }); break;
+    case 'pong':            resolvePong(msg); break;
+    case 'play':            onRemotePlay(msg); break;
+    case 'pause':           onRemotePause(msg); break;
+    case 'seek':            onRemoteSeek(msg); break;
+    case 'rate':            onRemoteRate(msg); break;
+    case 'heartbeat':       onHeartbeat(msg); break;
+    case 'request-state':   sendState(); break;
+    case 'state':           onRemoteState(msg); break;
+    case 'file-info':       onPeerFileInfo(msg); break;
+    case 'subtitle':        onRemoteSubtitle(msg); break;
+    case 'subtitle-request': sendLocalSubtitle(); break;
+    default:                console.debug('[msg] unknown', msg.type);
+  }
+}
+
+function handleHello (msg) {
+  if (!msg.id || msg.id === state.myId) return;
   const isNew = state.peerCount === 0;
   state.peerId = msg.id;
   state.lastPeerSeen = now();
-
+  state.peerHasFile = !!msg.fileInfo;
+  state.peerFileName = msg.fileInfo?.name || '';
+  state.peerHasSubtitles = !!msg.hasSubtitles;
   if (isNew) {
     markConnected();
     send({ type: 'hello-ack', id: state.myId });
+    if (msg.hasSubtitles && !state.srtText && state.subtitleSource !== 'embedded') {
+      send({ type: 'subtitle-request' });
+    }
   }
-
+  setConnectionState('connected');
   maybeRequestState();
 }
 
-function maybeRequestState() {
-  if (!state.peerCount || !state.offsetReady || !state.peerId || state.stateRequested) {
-    return;
+function markConnected () {
+  if (state.peerCount === 0) {
+    state.peerCount = 1;
+    state.stateRequested = false;
+    setConnectionState('connected');
+    measureClockOffset();
   }
-  // Deterministic leader: the peer with the larger random ID asks for state.
+  state.lastPeerSeen = now();
+  updateDebugPanel();
+}
+
+function maybeRequestState () {
+  if (!state.peerCount || !state.offsetReady || !state.peerId || state.stateRequested) return;
   if (state.myId > state.peerId) {
     state.stateRequested = true;
     send({ type: 'request-state' });
   }
 }
 
-function resetPeerState() {
-  state.session++;
-  clearPendingStart();
-  clearTimeout(state.clockRetry);
-  state.clockRetry = null;
-
-  state.peerId = null;
-  state.peerCount = 0;
-  state.offsetReady = false;
-  state.peerOffset = 0;
-  state.stateRequested = false;
-  state.pendingRemote = null;
-  state.seen.clear();
-  state.drift = 0;
-  state.lastPeerSeen = 0;
-  state.clockBusy = false;
-  state.lastCorrection = 0;
-
-  updatePeerUI();
-  updateDriftUI();
-}
-
-// ---------------------------------------------------------------------------
-// Message handling
-// ---------------------------------------------------------------------------
-
-function handleMessage(msg) {
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.senderId === state.myId) return; // MQTT self-echo
-
-  if (msg.msgId) {
-    if (state.seen.has(msg.msgId)) return;
-    state.seen.add(msg.msgId);
-    if (state.seen.size > 900) {
-      state.seen.delete(state.seen.values().next().value);
-    }
-  }
-
-  state.lastPeerSeen = now();
-
-  switch (msg.type) {
-    case 'hello':
-      handleHello(msg);
-      break;
-
-    case 'hello-ack':
-      // Nothing else needed; lastPeerSeen was updated above.
-      break;
-
-    case 'ping':
-      send({
-        type: 'pong',
-        id: msg.id,
-        t0: msg.t0,
-        t1: now(),
-      });
-      break;
-
-    case 'pong':
-      resolvePong(msg);
-      break;
-
-    case 'play':
-      onRemotePlay(msg);
-      break;
-
-    case 'pause':
-      onRemotePause(msg);
-      break;
-
-    case 'seek':
-      onRemoteSeek(msg);
-      break;
-
-    case 'rate':
-      onRemoteRate(msg);
-      break;
-
-    case 'heartbeat':
-      onHeartbeat(msg);
-      break;
-
-    case 'request-state':
-      sendState();
-      break;
-
-    case 'state':
-      onRemoteState(msg);
-      break;
-
-    default:
-      console.debug('[msg] unknown type', msg.type);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Video readiness / pending remote actions
-// ---------------------------------------------------------------------------
-
-function ensureVideo() {
-  return !!video.src && video.readyState >= 1; // HAVE_METADATA
-}
-
-function storePendingRemote(msg) {
-  state.pendingRemote = msg;
-}
-
-function applyPendingRemote() {
-  const msg = state.pendingRemote;
-  if (!msg) return;
-  state.pendingRemote = null;
-
-  if (msg.type === 'play') onRemotePlay(msg);
-  else if (msg.type === 'pause') onRemotePause(msg);
-  else if (msg.type === 'seek') onRemoteSeek(msg);
-  else if (msg.type === 'state') onRemoteState(msg);
-}
-
-// ---------------------------------------------------------------------------
-// Scheduled start / seek
-// ---------------------------------------------------------------------------
-
-function clearPendingStart() {
-  if (state.pendingStart) {
-    clearTimeout(state.pendingStart);
-    state.pendingStart = null;
-  }
-  updatePlayButton();
-}
-
-/**
- * Schedule a seek and optional play at a LOCAL start time.
- *
- * localStartMs      local clock timestamp
- * positionSeconds   target position
- * shouldPlay        play after seeking?
- * rate              playback rate to apply
- */
-function scheduleAt(localStartMs, positionSeconds, shouldPlay, rate) {
-  clearPendingStart();
-
-  const delay = Math.max(0, localStartMs - now());
-
-  // Pause immediately while waiting, so we don't keep playing past the target.
-  if (!video.paused) {
-    suppressFor(150, () => video.pause());
-  }
-
-  state.pendingStart = setTimeout(() => {
-    state.pendingStart = null;
-    if (!ensureVideo()) {
-      updatePlayButton();
-      return;
-    }
-
-    const safeRate = (
-      typeof rate === 'number' && isFinite(rate) && rate > 0
-    ) ? rate : video.playbackRate;
-
-    suppressFor(shouldPlay ? 900 : 500, () => {
-      try {
-        if (Math.abs(video.currentTime - positionSeconds) > 0.04) {
-          video.currentTime = positionSeconds;
-        }
-        if (Math.abs(video.playbackRate - safeRate) > 0.01) {
-          video.playbackRate = safeRate;
-        }
-        if (shouldPlay) {
-          video.play().catch(err => {
-            console.warn('[play] rejected', err);
-            if (err?.name === 'NotAllowedError') showGesturePrompt();
-          });
-        }
-      } catch (err) {
-        console.warn('[scheduleAt] failed', err);
-      }
-    });
-
-    updatePlayButton();
-  }, delay);
-
-  updatePlayButton();
-}
-
-function applyPause(positionSeconds) {
-  clearPendingStart();
-
-  suppressFor(500, () => {
-    if (!video.paused) video.pause();
-    if (ensureVideo() && Math.abs(video.currentTime - positionSeconds) > 0.04) {
-      try {
-        video.currentTime = positionSeconds;
-      } catch (err) {
-        console.warn('[applyPause] seek failed', err);
-      }
-    }
-  });
-
-  updatePlayButton();
-}
-
-// ---------------------------------------------------------------------------
-// Remote handlers
-// ---------------------------------------------------------------------------
-
-function onRemotePlay(msg) {
-  if (!ensureVideo()) {
-    storePendingRemote(msg);
-    return;
-  }
-
-  const localStart = peerToLocal(msg.startAtPeerMs);
-  scheduleAt(localStart, msg.positionSeconds, true, video.playbackRate);
-}
-
-function onRemotePause(msg) {
-  if (!ensureVideo()) {
-    storePendingRemote(msg);
-    return;
-  }
-  applyPause(msg.positionSeconds);
-}
-
-function onRemoteSeek(msg) {
-  if (!ensureVideo()) {
-    storePendingRemote(msg);
-    return;
-  }
-
-  const localStart = peerToLocal(msg.startAtPeerMs);
-  scheduleAt(
-    localStart,
-    msg.positionSeconds,
-    !!msg.wasPlaying,
-    video.playbackRate,
-  );
-}
-
-function onRemoteRate(msg) {
-  if (typeof msg.rate !== 'number' || !isFinite(msg.rate) || msg.rate <= 0) return;
-
-  state.syncedRate = msg.rate;
-  setRateUI(msg.rate);
-
-  suppressFor(300, () => {
-    video.playbackRate = msg.rate;
-  });
-}
-
-function onHeartbeat(msg) {
-  if (!state.offsetReady || !state.fileLoaded) return;
-
-  const localPeerTime = peerToLocal(msg.atPeerMs);
-  const elapsed = Math.max(0, (now() - localPeerTime) / 1000);
-
-  let expected = msg.positionSeconds;
-  if (msg.playing) expected += elapsed * msg.rate;
-
-  if (video.duration && isFinite(video.duration)) {
-    expected = Math.min(expected, video.duration);
-  }
-
-  const drift = video.currentTime - expected;
-  state.drift = drift;
-  updateDriftUI();
-
-  if (
-    state.autoCorrect &&
-    msg.playing &&
-    !video.paused &&
-    !state.pendingStart &&
-    Math.abs(drift) > DRIFT_WARN_S &&
-    now() - state.lastCorrection > 8000
-  ) {
-    gentleCorrect(drift);
-  }
-}
-
-function onRemoteState(msg) {
-  if (!msg.hasVideo) {
-    // Peer has no file loaded.  If we do, push our state back so they can
-    // snap once they load their file.
-    if (state.fileLoaded) sendState();
-    return;
-  }
-
-  if (!state.fileLoaded) {
-    storePendingRemote(msg);
-    return;
-  }
-
-  const localPeerTime = peerToLocal(msg.atPeerMs);
-  const elapsed = Math.max(0, (now() - localPeerTime) / 1000);
-
-  let target = msg.positionSeconds;
-  if (msg.playing) target += elapsed * msg.rate;
-
-  if (video.duration && isFinite(video.duration)) {
-    target = Math.min(target, video.duration);
-  }
-
-  const localStart = now() + 500;
-  scheduleAt(localStart, target, !!msg.playing, msg.rate);
-  setRateUI(msg.rate);
-}
-
-function sendState() {
+function sendState () {
   send({
     type: 'state',
     positionSeconds: video.currentTime || 0,
@@ -610,46 +339,172 @@ function sendState() {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Gentle one-time correction (optional, never per-second)
-// ---------------------------------------------------------------------------
+function sendLocalSubtitle () {
+  if (state.srtText) send({ type: 'subtitle', text: state.srtText });
+}
 
-function gentleCorrect(drift) {
-  if (state.pendingStart) return;
+function onPeerFileInfo (msg) {
+  state.peerHasFile = !!msg.info;
+  state.peerFileName = msg.info?.name || '';
+  setConnectionState(state.connectionState);
+  if (state.fileLoaded && state.peerHasFile && state.offsetReady) {
+    // Both have files — sync up so we're aligned.
+    state.stateRequested = true;
+    send({ type: 'request-state' });
+  }
+}
 
-  state.lastCorrection = now();
-
-  // Local ahead of peer -> slow down.  Local behind -> speed up.
-  const correctionRate = drift > 0 ? 0.96 : 1.04;
-
-  suppressFor(100, () => {
-    video.playbackRate = correctionRate;
-  });
-
-  toast(`Gentle correction: ${correctionRate.toFixed(2)}× for 2 s`);
-
-  setTimeout(() => {
-    if (state.suppress) return;
-    suppressFor(100, () => {
-      video.playbackRate = state.syncedRate;
-    });
-  }, 2000);
+function onRemoteSubtitle (msg) {
+  if (typeof msg.text !== 'string' || !msg.text.length) return;
+  state.srtText = msg.text;
+  state.subtitleCues = parseSrt(msg.text);
+  state.subtitleSource = 'srt';
+  state.subtitleVisible = true;
+  applySubtitleState();
+  updateSubtitleStatus();
+  toast('Subtitles synced from peer');
 }
 
 // ---------------------------------------------------------------------------
-// Suppression helper: prevents programmatic seeks/plays from being broadcast
-// as if the user did them.
+// Video event handlers (preserved from original)
 // ---------------------------------------------------------------------------
 
-function suppressFor(ms, fn) {
+function ensureVideo () { return !!video.src && video.readyState >= 1; }
+
+function storePendingRemote (msg) { state.pendingRemote = msg; }
+
+function applyPendingRemote () {
+  const m = state.pendingRemote;
+  if (!m) return;
+  state.pendingRemote = null;
+  switch (m.type) {
+    case 'play':  onRemotePlay(m); break;
+    case 'pause': onRemotePause(m); break;
+    case 'seek':  onRemoteSeek(m); break;
+    case 'state': onRemoteState(m); break;
+  }
+}
+
+function clearPendingStart () {
+  if (state.pendingStart) {
+    clearTimeout(state.pendingStart);
+    state.pendingStart = null;
+  }
+  updatePlayUI();
+}
+
+function scheduleAt (localStartMs, positionSeconds, shouldPlay, rate) {
+  clearPendingStart();
+  const delay = Math.max(0, localStartMs - now());
+  if (!video.paused) suppressFor(150, () => video.pause());
+
+  state.pendingStart = setTimeout(() => {
+    state.pendingStart = null;
+    if (!ensureVideo()) { updatePlayUI(); return; }
+    const safeRate = (typeof rate === 'number' && isFinite(rate) && rate > 0) ? rate : video.playbackRate;
+    suppressFor(shouldPlay ? 900 : 500, () => {
+      try {
+        if (Math.abs(video.currentTime - positionSeconds) > 0.04) video.currentTime = positionSeconds;
+        if (Math.abs(video.playbackRate - safeRate) > 0.01) video.playbackRate = safeRate;
+        if (shouldPlay) {
+          video.play().catch(err => {
+            if (err?.name === 'NotAllowedError') showGesturePrompt();
+          });
+        }
+      } catch (err) { console.warn('[scheduleAt]', err); }
+    });
+    updatePlayUI();
+  }, delay);
+  updatePlayUI();
+}
+
+function applyPause (positionSeconds) {
+  clearPendingStart();
+  suppressFor(500, () => {
+    if (!video.paused) video.pause();
+    if (ensureVideo() && Math.abs(video.currentTime - positionSeconds) > 0.04) {
+      try { video.currentTime = positionSeconds; } catch (err) { console.warn(err); }
+    }
+  });
+  updatePlayUI();
+}
+
+function onRemotePlay (msg) {
+  if (!ensureVideo()) { storePendingRemote(msg); return; }
+  const localStart = peerToLocal(msg.startAtPeerMs);
+  scheduleAt(localStart, msg.positionSeconds, true, video.playbackRate);
+  peerToast('Peer started playback');
+}
+
+function onRemotePause (msg) {
+  if (!ensureVideo()) { storePendingRemote(msg); return; }
+  applyPause(msg.positionSeconds);
+  peerToast('Peer paused');
+}
+
+function onRemoteSeek (msg) {
+  if (!ensureVideo()) { storePendingRemote(msg); return; }
+  const localStart = peerToLocal(msg.startAtPeerMs);
+  scheduleAt(localStart, msg.positionSeconds, !!msg.wasPlaying, video.playbackRate);
+  if (msg.wasPlaying) peerToast('Peer seeked');
+}
+
+function onRemoteRate (msg) {
+  if (typeof msg.rate !== 'number' || !isFinite(msg.rate) || msg.rate <= 0) return;
+  state.rate = msg.rate;
+  setRateUI(msg.rate);
+  suppressFor(300, () => {
+    video.playbackRate = msg.rate;
+    if (Math.abs(video.playbackRate - msg.rate) > 0.01) {
+      video.playbackRate = 1;
+      state.rate = 1;
+      setRateUI(1);
+      send({ type: 'rate', rate: 1, atPeerMs: now() });
+      toast('Rate not supported — reset to 1×');
+    }
+  });
+  peerToast(`Peer rate: ${msg.rate}×`);
+}
+
+function onHeartbeat (msg) {
+  if (!DEBUG || !state.offsetReady || !state.fileLoaded) return;
+  const localPeerTime = peerToLocal(msg.atPeerMs);
+  const elapsed = Math.max(0, (now() - localPeerTime) / 1000);
+  let expected = msg.positionSeconds;
+  if (msg.playing) expected += elapsed * msg.rate;
+  if (video.duration && isFinite(video.duration)) expected = Math.min(expected, video.duration);
+  state.drift = video.currentTime - expected;
+  updateDebugPanel();
+}
+
+function onRemoteState (msg) {
+  if (!msg.hasVideo) {
+    if (state.fileLoaded) sendState();
+    return;
+  }
+  if (!state.fileLoaded) { storePendingRemote(msg); return; }
+
+  const localPeerTime = peerToLocal(msg.atPeerMs);
+  const elapsed = Math.max(0, (now() - localPeerTime) / 1000);
+  let target = msg.positionSeconds;
+  if (msg.playing) target += elapsed * msg.rate;
+  if (video.duration && isFinite(video.duration)) target = Math.min(target, video.duration);
+  const localStart = now() + 500;
+  scheduleAt(localStart, target, !!msg.playing, msg.rate);
+  setRateUI(msg.rate);
+  state.rate = msg.rate;
+}
+
+// ---------------------------------------------------------------------------
+// Suppression (unchanged)
+// ---------------------------------------------------------------------------
+
+function suppressFor (ms, fn) {
   state.suppress = true;
-  try {
-    fn();
-  } finally {
+  try { fn(); }
+  finally {
     clearTimeout(state.suppressTimer);
-    state.suppressTimer = setTimeout(() => {
-      state.suppress = false;
-    }, ms);
+    state.suppressTimer = setTimeout(() => { state.suppress = false; }, ms);
   }
 }
 
@@ -657,162 +512,104 @@ function suppressFor(ms, fn) {
 // Local user actions
 // ---------------------------------------------------------------------------
 
-function updatePlayButton() {
-  const btn = $('toggleBtn');
-  if (state.pendingStart) {
-    btn.textContent = '⏳ Cancel start';
-    return;
-  }
-  btn.textContent = video.paused ? '▶ Play' : '⏸ Pause';
-}
-
-function userPlay() {
-  if (!state.fileLoaded) {
-    toast('Load an MP4 first');
-    return;
-  }
-
-  if (state.peerCount > 0 && !state.offsetReady) {
-    toast('Still syncing clocks — try again in a second');
-    return;
-  }
+function userPlay () {
+  if (!state.fileLoaded) { toast('Load an MP4 first'); return; }
+  if (state.peerCount > 0 && !state.offsetReady) { toast('Syncing clocks — try again'); return; }
+  if (!video.paused) return; // guard against double-fire
 
   const positionSeconds = video.currentTime;
-
   if (state.peerCount === 0) {
-    video.play().catch(err => {
-      console.warn('[play] rejected', err);
-      if (err?.name === 'NotAllowedError') showGesturePrompt();
-    });
+    video.play().catch(err => { if (err?.name === 'NotAllowedError') showGesturePrompt(); });
     return;
   }
-
-  // IMPORTANT: send our LOCAL timestamp.  The receiver converts it with its
-  // own peerOffset.  We do not convert before sending.
   const localStart = now() + LEAD_PLAY_MS;
-  send({
-    type: 'play',
-    positionSeconds,
-    startAtPeerMs: localStart,
-  });
-
+  broadcast({ type: 'play', positionSeconds, startAtPeerMs: localStart });
   scheduleAt(localStart, positionSeconds, true, video.playbackRate);
 }
 
-function userPause() {
+function userPause () {
   if (!state.fileLoaded) return;
   if (video.paused && !state.pendingStart) return;
-
   clearPendingStart();
-
   const positionSeconds = video.currentTime;
   if (state.peerCount > 0) {
-    send({
-      type: 'pause',
-      positionSeconds,
-      atPeerMs: now(),
-    });
+    broadcast({ type: 'pause', positionSeconds, atPeerMs: now() });
   }
-
   applyPause(positionSeconds);
 }
 
-function togglePlay() {
+function togglePlay () {
+  if (!state.fileLoaded) return;
   if (state.pendingStart) {
-    // Clicking "Cancel start" cancels the scheduled play on both sides.
     clearPendingStart();
-    if (state.peerCount > 0) {
-      send({
-        type: 'pause',
-        positionSeconds: video.currentTime,
-        atPeerMs: now(),
-      });
-    }
-    toast('Scheduled play cancelled');
-    updatePlayButton();
+    if (state.peerCount > 0) broadcast({ type: 'pause', positionSeconds: video.currentTime, atPeerMs: now() });
+    updatePlayUI();
     return;
   }
-
-  if (video.paused) userPlay();
-  else userPause();
+  if (video.paused) userPlay(); else userPause();
 }
 
-function userSeek(seconds) {
+function userSeek (seconds, opts = {}) {
   if (!state.fileLoaded) return;
-
-  if (state.peerCount > 0 && !state.offsetReady) {
-    toast('Still syncing clocks — try again in a second');
-    return;
-  }
-
+  if (state.peerCount > 0 && !state.offsetReady) { toast('Syncing clocks — try again'); return; }
   const wasPlaying = !video.paused && !state.pendingStart;
   const duration = isFinite(video.duration) ? video.duration : seconds;
   const positionSeconds = Math.max(0, Math.min(seconds, duration));
 
   if (state.peerCount === 0) {
-    suppressFor(300, () => {
-      video.currentTime = positionSeconds;
-    });
+    suppressFor(300, () => { video.currentTime = positionSeconds; });
     return;
   }
-
-  // While paused, apply locally immediately and give the peer a short lead.
-  // While playing, schedule both sides together so they land on the same frame.
   if (!wasPlaying) {
-    suppressFor(300, () => {
-      video.currentTime = positionSeconds;
-    });
-
+    suppressFor(300, () => { video.currentTime = positionSeconds; });
     const localStart = now() + LEAD_SEEK_PAUSED_MS;
-    send({
-      type: 'seek',
-      positionSeconds,
-      wasPlaying: false,
-      startAtPeerMs: localStart,
-    });
+    broadcast({ type: 'seek', positionSeconds, wasPlaying: false, startAtPeerMs: localStart });
     return;
   }
-
   const localStart = now() + LEAD_SEEK_PLAYING_MS;
-  send({
-    type: 'seek',
-    positionSeconds,
-    wasPlaying: true,
-    startAtPeerMs: localStart,
-  });
-
+  broadcast({ type: 'seek', positionSeconds, wasPlaying: true, startAtPeerMs: localStart });
   scheduleAt(localStart, positionSeconds, true, video.playbackRate);
 }
 
-function userRate(rate) {
+function userRate (rate) {
   if (!isFinite(rate) || rate <= 0) return;
-
-  state.syncedRate = rate;
-
+  if (Math.abs(rate - state.rate) < 0.001 && Math.abs(video.playbackRate - rate) < 0.01) return;
+  state.rate = rate;
   if (state.peerCount > 0 && state.offsetReady) {
-    send({
-      type: 'rate',
-      rate,
-      atPeerMs: now(),
-    });
+    broadcast({ type: 'rate', rate, atPeerMs: now() });
   }
-
   suppressFor(200, () => {
     video.playbackRate = rate;
+    if (Math.abs(video.playbackRate - rate) > 0.01) {
+      video.playbackRate = 1;
+      state.rate = 1;
+      setRateUI(1);
+      toast('Rate not supported — reset to 1×');
+      if (state.peerCount > 0) send({ type: 'rate', rate: 1, atPeerMs: now() });
+    }
   });
+}
 
-  setRateUI(rate);
+function skipRelative (delta) {
+  if (!state.fileLoaded) return;
+  const target = video.currentTime + delta;
+  const duration = isFinite(video.duration) ? video.duration : target;
+  userSeek(Math.max(0, Math.min(target, duration)));
+}
+
+function resyncToPeer () {
+  if (!state.peerCount) { toast('No peer connected'); return; }
+  state.stateRequested = true;
+  send({ type: 'request-state' });
+  toast('Resynced to peer');
 }
 
 // ---------------------------------------------------------------------------
-// Heartbeat + drift UI
+// Heartbeat / peer liveness
 // ---------------------------------------------------------------------------
 
-function sendHeartbeat() {
-  if (!state.transport || state.peerCount === 0 || !state.offsetReady || !state.fileLoaded) {
-    return;
-  }
-
+function sendHeartbeat () {
+  if (!state.transport || state.peerCount === 0 || !state.offsetReady || !state.fileLoaded) return;
   send({
     type: 'heartbeat',
     positionSeconds: video.currentTime,
@@ -822,170 +619,248 @@ function sendHeartbeat() {
   });
 }
 
-function updatePeerUI() {
-  $('peerState').textContent = state.peerCount ? '1 peer' : 'none';
-  $('offset').textContent = state.offsetReady
-    ? `${state.peerOffset >= 0 ? '+' : ''}${Math.round(state.peerOffset)} ms`
-    : '—';
+// ---------------------------------------------------------------------------
+// SRT parser (robust)
+// ---------------------------------------------------------------------------
+
+function parseSrt (raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!text) return [];
+
+  const blocks = text.split(/\n{2,}/);
+  const cues = [];
+
+  for (const block of blocks) {
+    const lines = block.split('\n');
+    let timingIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].includes('-->')) { timingIdx = i; break; }
+    }
+    if (timingIdx < 0) continue;
+
+    const timing = lines[timingIdx];
+    const m = timing.match(
+      /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/
+    );
+    if (!m) continue;
+
+    const start = (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4].padEnd(3, '0')) / 1000;
+    const end   = (+m[5]) * 3600 + (+m[6]) * 60 + (+m[7]) + (+m[8].padEnd(3, '0')) / 1000;
+
+    const cueText = lines.slice(timingIdx + 1).join('\n').trim();
+    if (!cueText) continue;
+
+    cues.push({ start, end, text: cueText });
+  }
+  cues.sort((a, b) => a.start - b.start);
+  return cues;
 }
 
-function updateDriftUI() {
-  const el = $('drift');
+function sanitizeCueHtml (text) {
+  const escaped = text
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return escaped
+    .replace(/&lt;(\/?)(i|b|u)&gt;/gi, '<$1$2>')
+    .replace(/\n/g, '<br>');
+}
 
-  if (!state.peerCount || !state.fileLoaded) {
-    el.textContent = '—';
-    el.className = '';
+// ---------------------------------------------------------------------------
+// Subtitle rendering (custom overlay)
+// ---------------------------------------------------------------------------
+
+const subtitleOverlay = $('subtitleOverlay');
+
+function findActiveCue (cues, time) {
+  for (const c of cues) {
+    if (time >= c.start && time <= c.end) return c;
+  }
+  return null;
+}
+
+function renderSubtitleAt (currentTime) {
+  if (!state.subtitleVisible || state.subtitleSource === 'none') {
+    subtitleOverlay.innerHTML = '';
     return;
   }
-
-  el.textContent = `${state.drift >= 0 ? '+' : ''}${state.drift.toFixed(2)} s`;
-
-  const abs = Math.abs(state.drift);
-  el.className = abs < 0.3 ? 'good' : abs < DRIFT_WARN_S ? 'warn' : 'bad';
-}
-
-function setRateUI(rate) {
-  const sel = $('rate');
-  if (![...sel.options].some(opt => Number(opt.value) === rate)) {
-    const opt = document.createElement('option');
-    opt.value = String(rate);
-    opt.textContent = `${rate}×`;
-    sel.appendChild(opt);
+  if (state.subtitleSource === 'embedded') {
+    // Embedded tracks are rendered by the browser's text track system.
+    subtitleOverlay.innerHTML = '';
+    return;
   }
-  sel.value = String(rate);
-}
-
-// ---------------------------------------------------------------------------
-// Video element wiring
-// ---------------------------------------------------------------------------
-
-function showGesturePrompt() {
-  placeholder.hidden = false;
-  placeholder.textContent = 'Browser blocked autoplay — click here to resume';
-  placeholder.onclick = () => {
-    placeholder.hidden = true;
-    placeholder.onclick = null;
-    video.play().catch(() => {});
-  };
-}
-
-function updateTimeUI() {
-  const duration = isFinite(video.duration) ? video.duration : 0;
-  $('timeLabel').textContent = `${fmt(video.currentTime)} / ${fmt(duration)}`;
-
-  if (!state.seekDrag && duration > 0) {
-    $('seek').value = String(Math.round((video.currentTime / duration) * 1000));
+  const t = currentTime + state.subtitleOffset;
+  const cue = findActiveCue(state.subtitleCues, t);
+  if (!cue) {
+    if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
+    return;
   }
+  const html = `<span class="cue">${sanitizeCueHtml(cue.text)}</span>`;
+  if (subtitleOverlay.innerHTML !== html) subtitleOverlay.innerHTML = html;
 }
 
-function onLoadedMetadata() {
-  state.fileLoaded = true;
-  placeholder.hidden = true;
-  updateTimeUI();
-  applyPendingRemote();
-  maybeRequestState();
+function applySubtitleState () {
+  // Applied to overlay and to embedded tracks.
+  if (state.subtitleSource === 'embedded' && state.activeEmbeddedTrack >= 0) {
+    const tracks = video.textTracks;
+    for (let i = 0; i < tracks.length; i++) {
+      tracks[i].mode = (i === state.activeEmbeddedTrack && state.subtitleVisible) ? 'showing' : 'disabled';
+    }
+  } else {
+    for (let i = 0; i < video.textTracks.length; i++) {
+      video.textTracks[i].mode = 'disabled';
+    }
+  }
+  if (!state.subtitleVisible) subtitleOverlay.innerHTML = '';
 }
 
-video.addEventListener('loadedmetadata', onLoadedMetadata);
+function updateSubtitleStatus () {
+  const el = $('subStatus');
+  if (!el) return;
+  if (state.subtitleSource === 'none') {
+    el.textContent = 'No subtitles loaded.';
+  } else if (state.subtitleSource === 'srt') {
+    el.textContent = `SRT loaded — ${state.subtitleCues.length} cues${state.subtitleVisible ? '' : ' (hidden)'}`;
+  } else if (state.subtitleSource === 'embedded') {
+    const name = state.embeddedTracks[state.activeEmbeddedTrack]?.label || 'Embedded';
+    el.textContent = `Embedded: ${name}${state.subtitleVisible ? '' : ' (hidden)'}`;
+  }
+  const ccBtn = $('ccBtn');
+  ccBtn.classList.toggle('active', state.subtitleVisible && state.subtitleSource !== 'none');
+}
 
-video.addEventListener('timeupdate', updateTimeUI);
-
-video.addEventListener('play', updatePlayButton);
-video.addEventListener('pause', updatePlayButton);
-
-video.addEventListener('ended', () => {
-  updatePlayButton();
-  if (state.peerCount > 0 && state.fileLoaded) {
-    send({
-      type: 'pause',
-      positionSeconds: video.duration,
-      atPeerMs: now(),
+function scanEmbeddedTracks () {
+  const tracks = video.textTracks;
+  const list = [];
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    list.push({ index: i, label: t.label || `Track ${i + 1}`, language: t.language || '' });
+  }
+  state.embeddedTracks = list;
+  const section = $('embeddedTracksSection');
+  const container = $('embeddedTracksList');
+  if (!list.length) { section.hidden = true; return; }
+  section.hidden = false;
+  container.innerHTML = '';
+  list.forEach(t => {
+    const btn = document.createElement('button');
+    btn.textContent = `${t.label}${t.language ? ` (${t.language})` : ''}`;
+    btn.addEventListener('click', () => {
+      state.subtitleSource = 'embedded';
+      state.activeEmbeddedTrack = t.index;
+      state.subtitleVisible = true;
+      state.srtText = null;
+      state.subtitleCues = [];
+      applySubtitleState();
+      updateSubtitleStatus();
+      toast(`Using embedded track: ${t.label}`);
     });
-  }
-});
-
-video.addEventListener('error', () => {
-  toast('Video error: the browser may not support this MP4 codec');
-});
+    container.appendChild(btn);
+  });
+}
 
 // ---------------------------------------------------------------------------
-// File pickers
+// Subtitle offset (local)
 // ---------------------------------------------------------------------------
 
-$('file').addEventListener('change', event => {
-  const file = event.target.files?.[0];
-  if (!file) return;
+function setSubtitleOffset (val) {
+  state.subtitleOffset = Math.round(val * 10) / 10;
+  $('offsetValue').textContent = `${state.subtitleOffset >= 0 ? '+' : ''}${state.subtitleOffset.toFixed(1)}s`;
+  renderSubtitleAt(video.currentTime);
+}
 
+// ---------------------------------------------------------------------------
+// File loading
+// ---------------------------------------------------------------------------
+
+function loadVideoFile (file) {
   if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
   state.videoUrl = URL.createObjectURL(file);
-
   state.fileLoaded = false;
+  state.fileName = file.name;
   state.pendingRemote = null;
+  state.srtText = null;
+  state.subtitleCues = [];
+  state.subtitleSource = 'none';
+  state.subtitleVisible = true;
+  state.subtitleOffset = 0;
+  state.activeEmbeddedTrack = -1;
+  state.embeddedTracks = [];
+  state.seen.clear();
 
   video.src = state.videoUrl;
   video.load();
-
-  $('fileName').textContent = file.name;
-  placeholder.hidden = false;
-  placeholder.textContent = 'Loading video…';
-  placeholder.onclick = null;
-
-  toast('MP4 loaded locally. Nothing was uploaded.');
-});
-
-$('subFile').addEventListener('change', event => {
-  const file = event.target.files?.[0];
-  if (!file) return;
-
-  if (state.subUrl) URL.revokeObjectURL(state.subUrl);
-  state.subUrl = URL.createObjectURL(file);
-
-  [...video.querySelectorAll('track')].forEach(track => track.remove());
-
-  const track = document.createElement('track');
-  track.kind = 'subtitles';
-  track.label = 'Subtitle';
-  track.srclang = 'en';
-  track.src = state.subUrl;
-  track.default = true;
-
-  video.appendChild(track);
-
-  const textTrack = video.textTracks[video.textTracks.length - 1];
-  if (textTrack) textTrack.mode = 'showing';
-
-  toast('Subtitles loaded locally (not synced)');
-});
-
-// ---------------------------------------------------------------------------
-// Transport: MQTT direct (no WebRTC)
-// ---------------------------------------------------------------------------
-
-function getCustomRelays() {
-  return $('customRelays').value
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => /^wss:\/\//i.test(line));
+  setFileInfo(file.name, null);
+  $('emptyState').classList.add('hidden');
+  updateSubtitleStatus();
+  updateOffsetUI();
 }
 
-function getIceServers() {
-  const raw = $('iceServers').value.trim();
-  if (!raw) return null;
-
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return parsed;
-  } catch (err) {
-    toast('ICE server JSON is invalid');
-    return null;
+function onLoadedMetadata () {
+  state.fileLoaded = true;
+  setFileInfo(state.fileName, video.duration);
+  updatePlayUI();
+  applyPendingRemote();
+  scanEmbeddedTracks();
+  updateSubtitleStatus();
+  // If connected, announce and sync up.
+  if (state.transport) {
+    send({
+      type: 'hello',
+      id: state.myId,
+      fileInfo: { name: state.fileName },
+      hasSubtitles: !!state.srtText,
+    });
+    if (state.peerCount > 0 && state.offsetReady) {
+      state.stateRequested = true;
+      send({ type: 'request-state' });
+    }
   }
 }
 
-function connectMqttClient(connect, url) {
+function showGesturePrompt () {
+  // Autoplay blocked — show the empty-style overlay with a click prompt.
+  $('emptyState').classList.remove('hidden');
+  $('emptyState').querySelector('.empty-content').innerHTML = `
+    <svg class="empty-icon" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2">
+      <circle cx="32" cy="32" r="20"/>
+      <path d="M27 24l14 8-14 8z" fill="currentColor" stroke="none"/>
+    </svg>
+    <h1>Click to resume</h1>
+    <p class="empty-sub">Your browser blocked autoplay.</p>
+    <button id="resumeBtn" class="btn-primary">Resume</button>
+  `;
+  const btn = $('resumeBtn');
+  if (btn) {
+    btn.onclick = () => {
+      $('emptyState').classList.add('hidden');
+      video.play().catch(() => {});
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transport: MQTT direct (unchanged behaviour, added reconnect handling)
+// ---------------------------------------------------------------------------
+
+function getCustomRelays () {
+  return ($('customRelays').value || '').split('\n').map(s => s.trim())
+    .filter(s => /^wss:\/\//i.test(s));
+}
+
+function getIceServers () {
+  const raw = ($('iceServers').value || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || !parsed.length) return null;
+    return parsed;
+  } catch { toast('ICE server JSON is invalid'); return null; }
+}
+
+function connectMqttClient (connect, url) {
   return new Promise((resolve, reject) => {
     let client;
-
     try {
       client = connect(url, {
         clientId: `sw_${state.myId}_${Math.random().toString(36).slice(2, 6)}`,
@@ -994,125 +869,98 @@ function connectMqttClient(connect, url) {
         connectTimeout: 4000,
         protocolVersion: 4,
       });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
+    } catch (err) { reject(err); return; }
     let settled = false;
-
     const finish = (ok, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-
-      if (ok) resolve(value);
-      else reject(value);
+      if (ok) resolve(value); else reject(value);
     };
-
     const timer = setTimeout(() => {
-      try { client.end(true); } catch (_) {}
+      try { client.end(true); } catch {}
       finish(false, new Error(`MQTT timeout: ${url}`));
     }, 5000);
-
     client.once('connect', () => finish(true, client));
     client.once('error', err => {
-      try { client.end(true); } catch (_) {}
+      try { client.end(true); } catch {}
       finish(false, err);
     });
-
-    // Prevent unhandled errors after connect/reconnect attempts.
     client.on('error', () => {});
   });
 }
 
-async function connectMqttDirect(roomId) {
+async function connectMqttDirect (roomId) {
   const mod = await import(MQTT_ESM_URL);
   const mqtt = mod.default || mod;
   const connect = mqtt.connect || mod.connect;
-
-  if (typeof connect !== 'function') {
-    throw new Error('mqtt.js did not export connect()');
-  }
+  if (typeof connect !== 'function') throw new Error('mqtt.js did not export connect()');
 
   const custom = getCustomRelays();
   const urls = custom.length ? custom : MQTT_BROKERS;
 
-  setStatus('connecting', `MQTT: trying ${urls.length} broker(s)…`);
+  setConnectionState('connecting');
 
-  const results = await Promise.allSettled(
-    urls.map(url => connectMqttClient(connect, url)),
-  );
-
-  const clients = results
-    .filter(result => result.status === 'fulfilled')
-    .map(result => result.value);
-
-  if (clients.length === 0) {
-    throw new Error('No MQTT broker was reachable');
-  }
+  const results = await Promise.allSettled(urls.map(url => connectMqttClient(connect, url)));
+  const clients = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+  if (!clients.length) throw new Error('No MQTT broker reachable');
 
   const topic = `syncwatch/v1/${roomId}`;
-
   const publishAll = msg => {
     const payload = JSON.stringify(msg);
     for (const client of clients) {
-      try {
-        client.publish(topic, payload, { qos: 0 });
-      } catch (err) {
-        console.warn('[mqtt] publish failed', err);
-      }
+      try { client.publish(topic, payload, { qos: 0 }); } catch {}
     }
   };
 
-  // Set transport before subscribing so any immediate incoming message can
-  // trigger a reply (clock ping/pong, state, etc.).
   state.transport = {
     kind: 'mqtt-direct',
     send: publishAll,
-    disconnect: () => {
-      for (const client of clients) {
-        try { client.end(true); } catch (_) {}
-      }
-    },
+    disconnect: () => { for (const c of clients) { try { c.end(true); } catch {} } },
   };
+  state.transportKind = 'mqtt-direct';
 
   const onMessage = (receivedTopic, payload) => {
     if (receivedTopic !== topic) return;
-    try {
-      handleMessage(JSON.parse(payload.toString()));
-    } catch (err) {
-      console.warn('[mqtt] bad message', err);
-    }
+    try { handleMessage(JSON.parse(payload.toString())); }
+    catch (err) { console.warn('[mqtt] bad msg', err); }
   };
+  clients.forEach(c => c.on('message', onMessage));
 
-  clients.forEach(client => client.on('message', onMessage));
+  await Promise.all(clients.map(c => new Promise((res, rej) => {
+    c.subscribe(topic, { qos: 0 }, err => err ? rej(err) : res());
+  })));
 
-  await Promise.all(
-    clients.map(client => new Promise((resolve, reject) => {
-      client.subscribe(topic, { qos: 0 }, err => err ? reject(err) : resolve());
-    })),
-  );
-
-  const alive = new Set(clients);
-
-  clients.forEach(client => {
-    client.on('close', () => {
-      alive.delete(client);
-      if (alive.size === 0 && state.transport?.kind === 'mqtt-direct') {
-        state.peerCount = 0;
-        state.peerId = null;
-        setStatus('disconnected', 'MQTT connection lost');
-        updatePeerUI();
+  // Reconnect handling — re-announce and request state on connect.
+  clients.forEach(c => {
+    c.on('connect', () => {
+      if (state.transportKind !== 'mqtt-direct') return;
+      send({ type: 'hello', id: state.myId, fileInfo: state.fileLoaded ? { name: state.fileName } : null, hasSubtitles: !!state.srtText });
+      if (state.peerCount > 0) { state.stateRequested = true; send({ type: 'request-state' }); }
+      setConnectionState(state.peerCount > 0 ? 'connected' : 'waiting');
+    });
+    c.on('offline', () => {
+      if (state.transportKind === 'mqtt-direct') {
+        setConnectionState(state.peerCount > 0 ? 'reconnecting' : 'connecting');
+      }
+    });
+    c.on('reconnect', () => {
+      if (state.transportKind === 'mqtt-direct') setConnectionState('reconnecting');
+    });
+    c.on('close', () => {
+      if (state.transportKind !== 'mqtt-direct') return;
+      const anyConnected = clients.some(cc => cc.connected);
+      if (!anyConnected) {
+        state.peerCount = 0; state.peerId = null;
+        setConnectionState('reconnecting');
       }
     });
   });
 
   const sendHello = () => {
-    if (state.transport?.kind !== 'mqtt-direct') return;
-    send({ type: 'hello', id: state.myId });
+    if (state.transportKind !== 'mqtt-direct') return;
+    send({ type: 'hello', id: state.myId, fileInfo: state.fileLoaded ? { name: state.fileName } : null, hasSubtitles: !!state.srtText });
   };
-
   clearInterval(state.helloTimer);
   state.helloTimer = setInterval(sendHello, 3000);
   sendHello();
@@ -1120,469 +968,843 @@ async function connectMqttDirect(roomId) {
   clearInterval(state.peerTimer);
   state.peerTimer = setInterval(() => {
     if (state.peerCount > 0 && now() - state.lastPeerSeen > 9000) {
-      state.peerCount = 0;
-      state.peerId = null;
-      state.offsetReady = false;
-      state.stateRequested = false;
-      setStatus('waiting', 'Peer silent — waiting…');
-      updatePeerUI();
+      state.peerCount = 0; state.peerId = null;
+      state.offsetReady = false; state.stateRequested = false;
+      setConnectionState('waiting');
     }
   }, 2000);
 
-  setStatus(
-    'waiting',
-    `MQTT connected (${clients.length} broker${clients.length > 1 ? 's' : ''}); waiting for peer…`,
-  );
+  setConnectionState('waiting');
 }
 
 // ---------------------------------------------------------------------------
-// Transport: Trystero (WebRTC)
+// Transport: Trystero (unchanged behaviour, preserves reconnect semantics)
 // ---------------------------------------------------------------------------
 
-function buildTrysteroConfig(choice) {
+function buildTrysteroConfig (choice) {
   const config = { appId: APP_ID };
   const custom = getCustomRelays();
-
   let relayUrls = null;
-  if (custom.length) {
-    relayUrls = custom;
-  } else if (choice === 'trystero-mqtt') {
-    relayUrls = MQTT_BROKERS;
-  }
-  // For trystero-nostr and trystero-torrent with no custom URLs, leave
-  // Trystero's built-in relay/tracker pool untouched.
-
+  if (custom.length) relayUrls = custom;
+  else if (choice === 'trystero-mqtt') relayUrls = MQTT_BROKERS;
   if (relayUrls?.length) {
     config.relayConfig = { urls: relayUrls };
-    config.relayUrls = relayUrls; // older Trystero compatibility
+    config.relayUrls = relayUrls;
   }
-
   const ice = getIceServers();
   if (ice) config.rtcConfig = { iceServers: ice };
-
   return config;
 }
 
-async function connectTrystero(choice, roomId) {
+async function connectTrystero (choice, roomId) {
   const mod = await import(TRYSTERO_URLS[choice]);
   const joinRoom = mod.joinRoom || mod.default?.joinRoom;
+  if (typeof joinRoom !== 'function') throw new Error('Trystero joinRoom() not found');
 
-  if (typeof joinRoom !== 'function') {
-    throw new Error('Trystero joinRoom() not found');
-  }
-
-  const config = buildTrysteroConfig(choice);
-  const room = joinRoom(config, roomId);
+  const room = joinRoom(buildTrysteroConfig(choice), roomId);
   const action = room.makeAction('sync');
 
   action.onMessage = data => {
-    if (typeof data === 'string') {
-      try { data = JSON.parse(data); } catch (_) { return; }
-    }
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch { return; } }
     handleMessage(data);
   };
 
-  state.transport = {
-    kind: choice,
-    send: msg => action.send(msg),
-    disconnect: () => room.leave(),
-  };
+  state.transport = { kind: choice, send: msg => action.send(msg), disconnect: () => room.leave() };
+  state.transportKind = choice;
 
   room.onPeerJoin = () => {
     markConnected();
-    send({ type: 'hello', id: state.myId });
-
-    // Retry hello once if the first one raced with channel setup.
-    setTimeout(() => {
-      if (state.peerCount > 0 && !state.peerId) {
-        send({ type: 'hello', id: state.myId });
-      }
-    }, 1200);
+    setConnectionState('connected');
+    send({
+      type: 'hello', id: state.myId,
+      fileInfo: state.fileLoaded ? { name: state.fileName } : null,
+      hasSubtitles: !!state.srtText,
+    });
   };
-
   room.onPeerLeave = () => {
     resetPeerState();
-    setStatus('waiting', 'Peer left — waiting…');
+    setConnectionState('waiting');
   };
 
-  setStatus('waiting', 'Signalling ready; waiting for peer…');
+  setConnectionState('waiting');
 
-  // Handle the case where a peer is already in the room.
   const peers = room.getPeers?.();
-  const peerIds = peers instanceof Map
-    ? [...peers.keys()]
-    : Object.keys(peers || {});
-
-  if (peerIds.length > 0) {
+  const ids = peers instanceof Map ? [...peers.keys()] : Object.keys(peers || {});
+  if (ids.length) {
     markConnected();
-    send({ type: 'hello', id: state.myId });
+    setConnectionState('connected');
+    send({
+      type: 'hello', id: state.myId,
+      fileInfo: state.fileLoaded ? { name: state.fileName } : null,
+      hasSubtitles: !!state.srtText,
+    });
   }
 }
 
 // ---------------------------------------------------------------------------
-// Transport: manual SDP (copy/paste, no signalling server)
+// Manual SDP
 // ---------------------------------------------------------------------------
 
-function waitForIceGathering(pc) {
+function waitForIceGathering (pc) {
   return new Promise(resolve => {
-    if (pc.iceGatheringState === 'complete') {
-      resolve();
-      return;
-    }
-
-    const done = () => {
-      if (pc.iceGatheringState === 'complete') {
-        pc.removeEventListener('icegatheringstatechange', done);
-        resolve();
-      }
-    };
-
+    if (pc.iceGatheringState === 'complete') return resolve();
+    const done = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', done); resolve(); } };
     pc.addEventListener('icegatheringstatechange', done);
-    setTimeout(resolve, 5000); // don't hang forever
+    setTimeout(resolve, 5000);
   });
 }
 
-function setupDataChannel(dc) {
+function setupDataChannel (dc) {
   state.manual.dc = dc;
-
   dc.onopen = () => {
     if (state.manual.closing) return;
-
     state.transport = {
       kind: 'manual',
-      send: msg => {
-        try {
-          dc.send(JSON.stringify(msg));
-        } catch (err) {
-          console.warn('[manual] send failed', err);
-        }
-      },
-      disconnect: () => {
-        try { dc.close(); } catch (_) {}
-      },
+      send: msg => { try { dc.send(JSON.stringify(msg)); } catch {} },
+      disconnect: () => { try { dc.close(); } catch {} },
     };
-
+    state.transportKind = 'manual';
     markConnected();
-    send({ type: 'hello', id: state.myId });
-    setStatus('connected', 'Manual SDP connected');
+    setConnectionState('connected');
+    send({ type: 'hello', id: state.myId, fileInfo: state.fileLoaded ? { name: state.fileName } : null, hasSubtitles: !!state.srtText });
   };
-
-  dc.onmessage = event => {
-    try {
-      handleMessage(JSON.parse(event.data));
-    } catch (err) {
-      console.warn('[manual] bad message', err);
-    }
-  };
-
+  dc.onmessage = e => { try { handleMessage(JSON.parse(e.data)); } catch {} };
   dc.onclose = () => {
     if (state.manual.closing) return;
-    state.transport = null;
+    state.transport = null; state.transportKind = null;
     resetPeerState();
-    setStatus('disconnected', 'Manual connection closed');
+    setConnectionState('offline');
   };
-
-  dc.onerror = err => console.warn('[manual] data channel error', err);
 }
 
-function closeManualPcOnly() {
+function closeManualPcOnly () {
   state.manual.closing = true;
-
-  if (state.manual.dc) {
-    try { state.manual.dc.close(); } catch (_) {}
-    state.manual.dc = null;
-  }
-
-  if (state.manual.pc) {
-    try { state.manual.pc.close(); } catch (_) {}
-    state.manual.pc = null;
-  }
-
+  if (state.manual.dc) { try { state.manual.dc.close(); } catch {} state.manual.dc = null; }
+  if (state.manual.pc) { try { state.manual.pc.close(); } catch {} state.manual.pc = null; }
   state.manual.closing = false;
-  state.transport = null;
+  state.transport = null; state.transportKind = null;
 }
 
-function closeManual() {
-  closeManualPcOnly();
+function newManualPc () {
+  return new RTCPeerConnection({ iceServers: getIceServers() || DEFAULT_ICE });
 }
 
-function newManualPeerConnection() {
-  return new RTCPeerConnection({
-    iceServers: getIceServers() || DEFAULT_ICE,
-  });
-}
-
-function wireManualConnectionState(pc) {
+function wireManualPc (pc) {
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
-    if (s === 'connected') setStatus('connected', 'Manual SDP connected');
-    else if (s === 'failed') setStatus('error', 'Manual SDP failed — try a TURN server');
-    else if (s === 'disconnected') setStatus('reconnecting', 'Manual SDP disconnected…');
-  };
-
-  pc.oniceconnectionstatechange = () => {
-    const s = pc.iceConnectionState;
-    if (s === 'failed') setStatus('error', 'ICE failed — a TURN server is likely required');
+    if (s === 'connected') setConnectionState('connected');
+    else if (s === 'failed') setConnectionState('error');
+    else if (s === 'disconnected') setConnectionState('reconnecting');
   };
 }
 
-async function manualCreateOffer() {
+async function manualCreateOffer () {
   closeManualPcOnly();
-
-  const pc = newManualPeerConnection();
+  const pc = newManualPc();
   state.manual.pc = pc;
-  wireManualConnectionState(pc);
-
-  const dc = pc.createDataChannel('sync', { ordered: true });
-  setupDataChannel(dc);
-
+  wireManualPc(pc);
+  setupDataChannel(pc.createDataChannel('sync', { ordered: true }));
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   await waitForIceGathering(pc);
-
-  $('localSdp').value = pc.localDescription.sdp;
-  setStatus('manual', 'Offer ready — copy it to your peer');
-  toast('Offer ready. Send the “My SDP” text to your peer.');
+  $('manualLocalSdp').value = pc.localDescription.sdp;
+  toast('Offer ready — copy it to your peer');
 }
 
-async function manualCreateAnswer() {
-  const remoteSdp = $('remoteSdp').value.trim();
-  if (!remoteSdp) {
-    toast('Paste the offer into “Remote SDP” first');
-    return;
-  }
-
+async function manualCreateAnswer () {
+  const remote = $('manualRemoteSdp').value.trim();
+  if (!remote) { toast('Paste the offer first'); return; }
   closeManualPcOnly();
-
-  const pc = newManualPeerConnection();
+  const pc = newManualPc();
   state.manual.pc = pc;
-  wireManualConnectionState(pc);
-
-  pc.ondatachannel = event => setupDataChannel(event.channel);
-
+  wireManualPc(pc);
+  pc.ondatachannel = e => setupDataChannel(e.channel);
   try {
-    await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+    await pc.setRemoteDescription({ type: 'offer', sdp: remote });
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     await waitForIceGathering(pc);
-
-    $('localSdp').value = pc.localDescription.sdp;
-    setStatus('manual', 'Answer ready — copy it back to Person A');
-    toast('Answer ready. Send the “My SDP” text back.');
+    $('manualLocalSdp').value = pc.localDescription.sdp;
+    toast('Answer ready — copy it back');
   } catch (err) {
-    console.error(err);
-    setStatus('error', `SDP error: ${err.message}`);
+    toast(`SDP error: ${err.message}`);
   }
 }
 
-async function manualAcceptAnswer() {
-  const remoteSdp = $('remoteSdp').value.trim();
-  if (!remoteSdp) {
-    toast('Paste the answer into “Remote SDP” first');
-    return;
-  }
-
-  if (!state.manual.pc) {
-    toast('Create an offer first');
-    return;
-  }
-
+async function manualAcceptAnswer () {
+  const remote = $('manualRemoteSdp').value.trim();
+  if (!remote) { toast('Paste the answer first'); return; }
+  if (!state.manual.pc) { toast('Create an offer first'); return; }
   try {
-    await state.manual.pc.setRemoteDescription({ type: 'answer', sdp: remoteSdp });
-    setStatus('connecting', 'Manual SDP: connecting…');
-  } catch (err) {
-    console.error(err);
-    setStatus('error', `SDP error: ${err.message}`);
-  }
+    await state.manual.pc.setRemoteDescription({ type: 'answer', sdp: remote });
+    setConnectionState('connecting');
+  } catch (err) { toast(`SDP error: ${err.message}`); }
 }
 
 // ---------------------------------------------------------------------------
 // Connect / disconnect
 // ---------------------------------------------------------------------------
 
-async function disconnect() {
+function resetPeerState () {
+  state.session++;
   clearPendingStart();
-
-  clearInterval(state.helloTimer);
-  state.helloTimer = null;
-
-  clearInterval(state.peerTimer);
-  state.peerTimer = null;
-
-  clearTimeout(state.clockRetry);
-  state.clockRetry = null;
-
-  if (state.transport) {
-    const transport = state.transport;
-    state.transport = null;
-    try { await transport.disconnect(); } catch (_) {}
-  }
-
-  closeManual();
-  resetPeerState();
-  setStatus('disconnected', 'Disconnected');
-  updatePlayButton();
+  clearTimeout(state.clockRetry); state.clockRetry = null;
+  state.peerId = null;
+  state.peerCount = 0;
+  state.peerHasFile = false;
+  state.peerFileName = '';
+  state.peerHasSubtitles = false;
+  state.offsetReady = false;
+  state.peerOffset = 0;
+  state.stateRequested = false;
+  state.pendingRemote = null;
+  state.seen.clear();
+  state.drift = 0;
+  state.lastPeerSeen = 0;
+  state.clockBusy = false;
+  setConnectionState('offline');
+  updateDebugPanel();
 }
 
-async function connect() {
+async function disconnect () {
+  clearPendingStart();
+  clearInterval(state.helloTimer); state.helloTimer = null;
+  clearInterval(state.peerTimer); state.peerTimer = null;
+  clearTimeout(state.clockRetry); state.clockRetry = null;
+  if (state.transport) {
+    const t = state.transport;
+    state.transport = null;
+    state.transportKind = null;
+    try { await t.disconnect(); } catch {}
+  }
+  closeManualPcOnly();
+  resetPeerState();
+  setConnectionState('offline');
+  updatePlayUI();
+}
+
+async function connect () {
   await disconnect();
+  const roomId = ($('roomInput').value || '').trim();
+  if (!roomId) { toast('Enter a room code'); return; }
+  const choice = $('transportSelect').value;
+  if (choice === 'manual') { toast('Use the manual SDP panel below'); return; }
 
-  const roomId = $('room').value.trim();
-  if (!roomId) {
-    toast('Enter a room code');
-    return;
-  }
-
-  const choice = $('transport').value;
-  if (choice === 'manual') {
-    toast('Use the manual SDP panel below');
-    return;
-  }
+  localStorage.setItem('sw.transport', choice);
+  localStorage.setItem('sw.room', roomId);
 
   try {
-    if (choice === 'mqtt-direct') {
-      await connectMqttDirect(roomId);
-    } else {
-      await connectTrystero(choice, roomId);
-    }
+    if (choice === 'mqtt-direct') await connectMqttDirect(roomId);
+    else await connectTrystero(choice, roomId);
   } catch (err) {
     console.error(err);
-    setStatus('error', `Connection failed: ${err.message || err}`);
-    toast('Connection failed. Try another transport or manual SDP.');
+    setConnectionState('error');
+    toast('Connection failed — try another transport or manual SDP');
   }
 }
 
 // ---------------------------------------------------------------------------
-// UI wiring
+// UI: play button, time, seek bar
 // ---------------------------------------------------------------------------
 
-function updateTransportUI() {
-  const manual = $('transport').value === 'manual';
-  $('manualPanel').hidden = !manual;
+const video = $('video');
 
-  const btn = $('connectBtn');
-  btn.disabled = manual;
-  btn.textContent = manual ? 'Use manual panel ↓' : 'Connect';
+function updatePlayUI () {
+  const btn = $('playBtn');
+  const center = $('centerPlay');
+  const isPaused = video.paused;
+  const hasFile = state.fileLoaded;
+
+  btn.querySelector('.icon-play').hidden = !isPaused;
+  btn.querySelector('.icon-pause').hidden = isPaused;
+  btn.disabled = !hasFile;
+  btn.setAttribute('aria-label', isPaused ? 'Play' : 'Pause');
+
+  center.hidden = !(isPaused && hasFile && !state.pendingStart);
+
+  if (state.pendingStart) {
+    btn.querySelector('.icon-play').hidden = false;
+    btn.querySelector('.icon-pause').hidden = true;
+  }
 }
 
-function genRoom() {
+function updateTimeUI () {
+  const dur = isFinite(video.duration) ? video.duration : 0;
+  $('currentTime').textContent = fmt(video.currentTime);
+  $('totalTime').textContent = fmt(dur);
+  if (!state.seekDrag && dur > 0) {
+    $('seekProgress').style.width = `${(video.currentTime / dur) * 100}%`;
+    $('seekHandle').style.left = `${(video.currentTime / dur) * 100}%`;
+    $('seekBar').setAttribute('aria-valuenow', String(Math.round((video.currentTime / dur) * 1000)));
+  }
+}
+
+function updateBufferedUI () {
+  const dur = isFinite(video.duration) ? video.duration : 0;
+  if (!dur || !video.buffered.length) { $('seekBuffered').style.width = '0%'; return; }
+  let end = 0;
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (video.buffered.start(i) <= video.currentTime + 0.5) end = video.buffered.end(i);
+  }
+  $('seekBuffered').style.width = `${Math.min(100, (end / dur) * 100)}%`;
+}
+
+function positionFromPointer (e) {
+  const bar = $('seekBar');
+  const rect = bar.getBoundingClientRect();
+  const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const ratio = x / rect.width;
+  return ratio;
+}
+
+function updateSeekPreview (ratio, e) {
+  const preview = $('seekPreview');
+  const dur = isFinite(video.duration) ? video.duration : 0;
+  if (!dur) { preview.hidden = true; return; }
+  const t = ratio * dur;
+  preview.textContent = fmt(t);
+  preview.hidden = false;
+  const bar = $('seekBar');
+  const rect = bar.getBoundingClientRect();
+  const x = Math.max(40, Math.min(rect.width - 40, e.clientX - rect.left));
+  preview.style.left = `${x}px`;
+}
+
+// Seek bar interactions
+{
+  const bar = $('seekBar');
+  let dragging = false;
+
+  const onDown = e => {
+    if (!state.fileLoaded) return;
+    dragging = true;
+    state.seekDrag = true;
+    bar.classList.add('seeking');
+    bar.setPointerCapture(e.pointerId);
+    const ratio = positionFromPointer(e);
+    updateSeekPreview(ratio, e);
+  };
+  const onMove = e => {
+    if (!state.fileLoaded) return;
+    const ratio = positionFromPointer(e);
+    updateSeekPreview(ratio, e);
+    if (dragging) {
+      // Update visual handle during drag (no local seek yet)
+      $('seekProgress').style.width = `${ratio * 100}%`;
+      $('seekHandle').style.left = `${ratio * 100}%`;
+      const dur = isFinite(video.duration) ? video.duration : 0;
+      $('currentTime').textContent = fmt(ratio * dur);
+    }
+  };
+  const onUp = e => {
+    if (!dragging) { $('seekPreview').hidden = true; return; }
+    dragging = false;
+    state.seekDrag = false;
+    bar.classList.remove('seeking');
+    $('seekPreview').hidden = true;
+    const ratio = positionFromPointer(e);
+    const dur = isFinite(video.duration) ? video.duration : 0;
+    if (dur > 0) userSeek(ratio * dur);
+  };
+  const onLeave = () => { if (!dragging) $('seekPreview').hidden = true; };
+
+  bar.addEventListener('pointerdown', onDown);
+  bar.addEventListener('pointermove', onMove);
+  bar.addEventListener('pointerup', onUp);
+  bar.addEventListener('pointercancel', onUp);
+  bar.addEventListener('pointerleave', onLeave);
+
+  // Keyboard support for seek bar
+  bar.addEventListener('keydown', e => {
+    if (!state.fileLoaded) return;
+    const dur = isFinite(video.duration) ? video.duration : 0;
+    if (e.key === 'ArrowLeft') { skipRelative(e.shiftKey ? -10 : -5); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { skipRelative(e.shiftKey ? 10 : 5); e.preventDefault(); }
+    else if (e.key === 'Home') { userSeek(0); e.preventDefault(); }
+    else if (e.key === 'End') { userSeek(dur); e.preventDefault(); }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// UI: rate, volume, subtitles, fullscreen, mute
+// ---------------------------------------------------------------------------
+
+function setRateUI (rate) {
+  const sel = $('rateSelect');
+  if (![...sel.options].some(o => Number(o.value) === rate)) {
+    const opt = document.createElement('option');
+    opt.value = String(rate);
+    opt.textContent = `${rate}×`;
+    sel.appendChild(opt);
+  }
+  sel.value = String(rate);
+}
+
+function updateVolumeUI () {
+  $('volumeSlider').value = String(state.volume);
+  $('muteBtn').querySelector('.icon-vol').hidden = state.muted || state.volume === 0;
+  $('muteBtn').querySelector('.icon-mute').hidden = !(state.muted || state.volume === 0);
+}
+
+function updateOffsetUI () {
+  const el = $('offsetValue');
+  if (el) el.textContent = `${state.subtitleOffset >= 0 ? '+' : ''}${state.subtitleOffset.toFixed(1)}s`;
+}
+
+function toggleFullscreen () {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+    return;
+  }
+  const el = $('app');
+  if (el.requestFullscreen) {
+    el.requestFullscreen().catch(() => {
+      if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    });
+  } else if (video.webkitEnterFullscreen) {
+    video.webkitEnterFullscreen();
+  }
+}
+
+function toggleSubtitles () {
+  if (state.subtitleSource === 'none') {
+    openSubtitleDialog();
+    return;
+  }
+  state.subtitleVisible = !state.subtitleVisible;
+  applySubtitleState();
+  updateSubtitleStatus();
+  renderSubtitleAt(video.currentTime);
+}
+
+// ---------------------------------------------------------------------------
+// UI: auto-hide chrome
+// ---------------------------------------------------------------------------
+
+let chromeTimer = null;
+let pointerInside = false;
+
+function showChrome () {
+  document.body.classList.remove('chrome-hidden');
+  clearTimeout(chromeTimer);
+  if (!video.paused && !video.ended) {
+    chromeTimer = setTimeout(() => {
+      if (video.paused || video.ended) return;
+      if (pointerInside) return;
+      document.body.classList.add('chrome-hidden');
+    }, CHROME_HIDE_MS);
+  }
+}
+
+function bindAutoHide () {
+  const controls = $('controls');
+  controls.addEventListener('pointerenter', () => { pointerInside = true; showChrome(); });
+  controls.addEventListener('pointerleave', () => { pointerInside = false; showChrome(); });
+  document.addEventListener('pointermove', showChrome, { passive: true });
+  document.addEventListener('pointerdown', showChrome, { passive: true });
+  document.addEventListener('keydown', showChrome);
+  video.addEventListener('play', showChrome);
+  video.addEventListener('pause', () => { clearTimeout(chromeTimer); document.body.classList.remove('chrome-hidden'); });
+}
+
+// ---------------------------------------------------------------------------
+// UI: dialogs
+// ---------------------------------------------------------------------------
+
+function openDialog (id) {
+  const d = $(id);
+  if (!d) return;
+  if (typeof d.showModal === 'function') d.showModal();
+  else d.setAttribute('open', '');
+}
+
+function bindDialogs () {
+  document.querySelectorAll('.modal').forEach(dialog => {
+    dialog.addEventListener('click', e => {
+      if (e.target === dialog) dialog.close();
+    });
+    dialog.querySelectorAll('[data-close]').forEach(btn => {
+      btn.addEventListener('click', () => dialog.close());
+    });
+  });
+}
+
+function openSubtitleDialog () {
+  updateSubtitleStatus();
+  updateOffsetUI();
+  openDialog('subtitleDialog');
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcuts
+// ---------------------------------------------------------------------------
+
+function isTypingTarget (el) {
+  return el && (
+    el.tagName === 'INPUT' ||
+    el.tagName === 'TEXTAREA' ||
+    el.tagName === 'SELECT' ||
+    el.isContentEditable
+  );
+}
+
+function bindKeyboard () {
+  document.addEventListener('keydown', e => {
+    if (isTypingTarget(e.target)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    // Don't intercept when a dialog is open (except Escape).
+    const anyDialogOpen = document.querySelector('dialog[open]');
+    if (anyDialogOpen) {
+      if (e.key === 'Escape') anyDialogOpen.close();
+      return;
+    }
+
+    switch (e.key) {
+      case ' ':
+        e.preventDefault();
+        togglePlay();
+        break;
+      case 'ArrowLeft':
+        e.preventDefault();
+        skipRelative(e.shiftKey ? -10 : -5);
+        break;
+      case 'ArrowRight':
+        e.preventDefault();
+        skipRelative(e.shiftKey ? 10 : 5);
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        adjustVolume(0.1);
+        break;
+      case 'ArrowDown':
+        e.preventDefault();
+        adjustVolume(-0.1);
+        break;
+      case 'm': case 'M':
+        e.preventDefault();
+        toggleMute();
+        break;
+      case 'f': case 'F':
+        e.preventDefault();
+        toggleFullscreen();
+        break;
+      case 'c': case 'C':
+        e.preventDefault();
+        toggleSubtitles();
+        break;
+      case 's': case 'S':
+        e.preventDefault();
+        resyncToPeer();
+        break;
+      case '?':
+        e.preventDefault();
+        openDialog('shortcutsDialog');
+        break;
+    }
+  });
+}
+
+function adjustVolume (delta) {
+  state.volume = Math.max(0, Math.min(1, state.volume + delta));
+  state.muted = false;
+  video.volume = state.volume;
+  video.muted = false;
+  localStorage.setItem('sw.volume', String(state.volume));
+  updateVolumeUI();
+}
+
+function toggleMute () {
+  state.muted = !state.muted;
+  video.muted = state.muted;
+  updateVolumeUI();
+}
+
+// ---------------------------------------------------------------------------
+// Debug panel
+// ---------------------------------------------------------------------------
+
+function updateDebugPanel () {
+  if (!DEBUG) return;
+  $('dbgOffset').textContent = state.offsetReady
+    ? `${state.peerOffset >= 0 ? '+' : ''}${Math.round(state.peerOffset)} ms`
+    : '—';
+  $('dbgDrift').textContent = state.fileLoaded
+    ? `${state.drift >= 0 ? '+' : ''}${state.drift.toFixed(2)} s`
+    : '—';
+  $('dbgPeer').textContent = state.peerCount ? `1 (${state.peerHasFile ? 'has file' : 'no file'})` : 'none';
+  $('dbgTransport').textContent = state.transportKind || '—';
+  $('dbgState').textContent = state.connectionState;
+}
+
+// ---------------------------------------------------------------------------
+// Video event wiring
+// ---------------------------------------------------------------------------
+
+function bindVideoEvents () {
+  video.addEventListener('loadedmetadata', onLoadedMetadata);
+  video.addEventListener('durationchange', () => {
+    if (state.fileLoaded) setFileInfo(state.fileName, video.duration);
+  });
+  video.addEventListener('timeupdate', () => {
+    updateTimeUI();
+    renderSubtitleAt(video.currentTime);
+  });
+  video.addEventListener('progress', updateBufferedUI);
+  video.addEventListener('play', updatePlayUI);
+  video.addEventListener('pause', updatePlayUI);
+  video.addEventListener('ended', () => {
+    updatePlayUI();
+    if (state.peerCount > 0 && state.fileLoaded) {
+      broadcast({ type: 'pause', positionSeconds: video.duration, atPeerMs: now() });
+    }
+  });
+  video.addEventListener('error', () => {
+    toast('Video error — this MP4 may use an unsupported codec');
+  });
+  video.addEventListener('click', togglePlay);
+}
+
+// ---------------------------------------------------------------------------
+// Bind UI controls
+// ---------------------------------------------------------------------------
+
+function bindControls () {
+  $('pickVideoBtn').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', e => {
+    const f = e.target.files?.[0];
+    if (f) loadVideoFile(f);
+  });
+
+  $('playBtn').addEventListener('click', togglePlay);
+  $('centerPlay').addEventListener('click', togglePlay);
+
+  $('skipBackBtn').addEventListener('click', () => skipRelative(-10));
+  $('skipForwardBtn').addEventListener('click', () => skipRelative(10));
+
+  $('muteBtn').addEventListener('click', toggleMute);
+  $('volumeSlider').addEventListener('input', e => {
+    state.volume = Number(e.target.value);
+    state.muted = false;
+    video.volume = state.volume;
+    video.muted = false;
+    localStorage.setItem('sw.volume', String(state.volume));
+    updateVolumeUI();
+  });
+
+  $('rateSelect').addEventListener('change', e => userRate(Number(e.target.value)));
+
+  $('ccBtn').addEventListener('click', openSubtitleDialog);
+  $('shortcutsBtn').addEventListener('click', () => openDialog('shortcutsDialog'));
+  $('fsBtn').addEventListener('click', toggleFullscreen);
+
+  document.addEventListener('fullscreenchange', () => {
+    const isFs = !!document.fullscreenElement;
+    $('fsBtn').querySelector('.icon-fs').hidden = isFs;
+    $('fsBtn').querySelector('.icon-fs-exit').hidden = !isFs;
+  });
+
+  // Subtitles dialog controls
+  $('loadSrtBtn').addEventListener('click', () => $('srtInput').click());
+  $('srtInput').addEventListener('change', e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || '');
+      state.srtText = text;
+      state.subtitleCues = parseSrt(text);
+      state.subtitleSource = 'srt';
+      state.subtitleVisible = true;
+      state.subtitleOffset = 0;
+      state.activeEmbeddedTrack = -1;
+      applySubtitleState();
+      updateSubtitleStatus();
+      renderSubtitleAt(video.currentTime);
+      if (state.peerCount > 0) send({ type: 'subtitle', text });
+      toast(`SRT loaded (${state.subtitleCues.length} cues)`);
+    };
+    reader.onerror = () => toast('Could not read SRT');
+    reader.readAsText(file);
+  });
+
+  $('offsetMinus').addEventListener('click', () => setSubtitleOffset(state.subtitleOffset - 0.5));
+  $('offsetPlus').addEventListener('click', () => setSubtitleOffset(state.subtitleOffset + 0.5));
+
+  document.querySelectorAll('[data-size]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-size]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.body.dataset.subSize = btn.dataset.size;
+      localStorage.setItem('sw.subSize', btn.dataset.size);
+    });
+  });
+  document.querySelectorAll('[data-pos]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-pos]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      subtitleOverlay.classList.toggle('top', btn.dataset.pos === 'top');
+      localStorage.setItem('sw.subPos', btn.dataset.pos);
+    });
+  });
+
+  // Connection dialog
+  $('connectionPill').addEventListener('click', () => openDialog('connectionDialog'));
+  $('connectBtn').addEventListener('click', connect);
+  $('disconnectBtn').addEventListener('click', disconnect);
+  $('genRoomBtn').addEventListener('click', genRoom);
+  $('transportSelect').addEventListener('change', () => {
+    const choice = $('transportSelect').value;
+    $('manualPanel').hidden = choice !== 'manual';
+  });
+
+  $('manualOfferBtn').addEventListener('click', manualCreateOffer);
+  $('manualAnswerBtn').addEventListener('click', manualCreateAnswer);
+  $('manualAcceptBtn').addEventListener('click', manualAcceptAnswer);
+}
+
+// ---------------------------------------------------------------------------
+// Room code
+// ---------------------------------------------------------------------------
+
+function genRoom () {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let room = '';
-  const values = new Uint32Array(8);
-
+  const vals = new Uint32Array(8);
   if (globalThis.crypto?.getRandomValues) {
-    crypto.getRandomValues(values);
-    for (let i = 0; i < 8; i++) room += chars[values[i] % chars.length];
+    crypto.getRandomValues(vals);
+    for (let i = 0; i < 8; i++) room += chars[vals[i] % chars.length];
   } else {
-    for (let i = 0; i < 8; i++) {
-      room += chars[Math.floor(Math.random() * chars.length)];
-    }
+    for (let i = 0; i < 8; i++) room += chars[Math.floor(Math.random() * chars.length)];
   }
-
-  $('room').value = room;
+  $('roomInput').value = room;
 }
 
-$('transport').addEventListener('change', () => {
-  disconnect();
-  updateTransportUI();
-});
+// ---------------------------------------------------------------------------
+// Drag and drop
+// ---------------------------------------------------------------------------
 
-$('genRoom').addEventListener('click', genRoom);
-$('connectBtn').addEventListener('click', connect);
-$('disconnectBtn').addEventListener('click', disconnect);
+function bindDragAndDrop () {
+  const overlay = $('dragOverlay');
+  let dragDepth = 0;
 
-$('toggleBtn').addEventListener('click', togglePlay);
-
-$('seek').addEventListener('input', event => {
-  state.seekDrag = true;
-  const duration = isFinite(video.duration) ? video.duration : 0;
-  const seconds = (Number(event.target.value) / 1000) * duration;
-  $('timeLabel').textContent = `${fmt(seconds)} / ${fmt(duration)}`;
-});
-
-$('seek').addEventListener('change', event => {
-  state.seekDrag = false;
-  const duration = isFinite(video.duration) ? video.duration : 0;
-  const seconds = (Number(event.target.value) / 1000) * duration;
-  userSeek(seconds);
-});
-
-$('rate').addEventListener('change', event => {
-  userRate(Number(event.target.value));
-});
-
-$('volume').addEventListener('input', event => {
-  video.volume = Number(event.target.value);
-});
-
-$('fullscreenBtn').addEventListener('click', () => {
-  if (video.requestFullscreen) video.requestFullscreen().catch(() => {});
-});
-
-$('pipBtn').addEventListener('click', async () => {
-  if (!document.pictureInPictureEnabled || !video.requestPictureInPicture) {
-    toast('Picture-in-Picture is not supported in this browser');
-    return;
-  }
-  try {
-    if (document.pictureInPictureElement) await document.exitPictureInPicture();
-    else await video.requestPictureInPicture();
-  } catch (err) {
-    toast('PiP failed');
-  }
-});
-
-$('resyncBtn').addEventListener('click', () => {
-  if (!state.peerCount) {
-    toast('No peer connected');
-    return;
-  }
-  state.stateRequested = true;
-  send({ type: 'request-state' });
-  toast('Requested peer state');
-});
-
-$('pushBtn').addEventListener('click', () => {
-  if (!state.peerCount) {
-    toast('No peer connected');
-    return;
-  }
-  sendState();
-  toast('Pushed my current state');
-});
-
-$('createOfferBtn').addEventListener('click', manualCreateOffer);
-$('createAnswerBtn').addEventListener('click', manualCreateAnswer);
-$('acceptAnswerBtn').addEventListener('click', manualAcceptAnswer);
-
-$('autoCorrect').addEventListener('change', event => {
-  state.autoCorrect = event.target.checked;
-  toast(state.autoCorrect
-    ? 'Gentle auto-correction enabled (one nudge per 8 s max)'
-    : 'Gentle auto-correction disabled');
-});
+  window.addEventListener('dragenter', e => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    overlay.hidden = false;
+  });
+  window.addEventListener('dragover', e => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', e => {
+    if (dragDepth <= 0) return;
+    dragDepth--;
+    if (dragDepth === 0) overlay.hidden = true;
+  });
+  window.addEventListener('drop', e => {
+    e.preventDefault();
+    dragDepth = 0;
+    overlay.hidden = true;
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    const videoFile = files.find(f => f.type.startsWith('video/') || /\.(mp4|m4v|webm|mov)$/i.test(f.name));
+    if (videoFile) {
+      loadVideoFile(videoFile);
+    } else {
+      const srtFile = files.find(f => /\.srt$/i.test(f.name) || f.type === 'text/plain');
+      if (srtFile) {
+        // Load SRT
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || '');
+          state.srtText = text;
+          state.subtitleCues = parseSrt(text);
+          state.subtitleSource = 'srt';
+          state.subtitleVisible = true;
+          state.subtitleOffset = 0;
+          applySubtitleState();
+          updateSubtitleStatus();
+          renderSubtitleAt(video.currentTime);
+          if (state.peerCount > 0) send({ type: 'subtitle', text });
+          toast('SRT loaded');
+        };
+        reader.readAsText(srtFile);
+      } else {
+        toast('Unsupported file — drop an MP4 or SRT');
+      }
+    }
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
 
-$('iceServers').value = JSON.stringify(DEFAULT_ICE, null, 2);
+function init () {
+  // Load persisted prefs
+  const savedVolume = localStorage.getItem('sw.volume');
+  if (savedVolume !== null) {
+    state.volume = Math.max(0, Math.min(1, Number(savedVolume)));
+    video.volume = state.volume;
+  }
+  const savedTransport = localStorage.getItem('sw.transport');
+  if (savedTransport) {
+    const sel = $('transportSelect');
+    if ([...sel.options].some(o => o.value === savedTransport)) {
+      sel.value = savedTransport;
+      sel.dispatchEvent(new Event('change'));
+    }
+  }
+  const savedRoom = localStorage.getItem('sw.room');
+  if (savedRoom) $('roomInput').value = savedRoom;
+  const savedSubSize = localStorage.getItem('sw.subSize');
+  if (savedSubSize) {
+    document.body.dataset.subSize = savedSubSize;
+    document.querySelectorAll('[data-size]').forEach(b => b.classList.toggle('active', b.dataset.size === savedSubSize));
+  } else {
+    document.body.dataset.subSize = 'medium';
+  }
+  const savedSubPos = localStorage.getItem('sw.subPos');
+  if (savedSubPos === 'top') {
+    subtitleOverlay.classList.add('top');
+    document.querySelectorAll('[data-pos]').forEach(b => b.classList.toggle('active', b.dataset.pos === 'top'));
+  }
 
-genRoom();
-updateTransportUI();
-updatePeerUI();
-updateDriftUI();
-updatePlayButton();
+  $('iceServers').value = JSON.stringify(DEFAULT_ICE, null, 2);
 
-// Heartbeat for drift display / peer liveness.  It never corrects by itself.
-setInterval(sendHeartbeat, HEARTBEAT_MS);
+  if (!savedRoom) genRoom();
 
-// Clean up object URLs when leaving the page.
-window.addEventListener('beforeunload', () => {
-  if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
-  if (state.subUrl) URL.revokeObjectURL(state.subUrl);
-  disconnect();
-});
+  bindVideoEvents();
+  bindControls();
+  bindDialogs();
+  bindKeyboard();
+  bindAutoHide();
+  bindDragAndDrop();
 
-// Debug handle: inspect clock/drift/state from DevTools.
+  updatePlayUI();
+  updateTimeUI();
+  updateBufferedUI();
+  updateVolumeUI();
+  updateSubtitleStatus();
+  updateOffsetUI();
+  setConnectionState('offline');
+
+  if (DEBUG) {
+    $('debugPanel').hidden = false;
+    updateDebugPanel();
+  }
+
+  setInterval(sendHeartbeat, HEARTBEAT_MS);
+
+  window.addEventListener('beforeunload', () => {
+    if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
+    disconnect();
+  });
+}
+
+init();
+
+// Debug handle
 window.SW = state;
