@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SyncWatch — synchronized local MP4</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>SyncWatch</h1>
+    <p class="sub">Watch the same local MP4 together. Use Google Meet for voice/audio.</p>
+  </header>
+
+  <main>
+    <section class="player">
+      <div class="video-wrap">
+        <video id="video" playsinline preload="metadata"></video>
+        <div id="placeholder" class="placeholder">Choose your MP4 file to begin</div>
+      </div>
+
+      <div class="controls">
+        <button id="toggleBtn" class="primary">▶ Play</button>
+        <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+        <span id="timeLabel" class="time">00:00 / 00:00</span>
+      </div>
+
+      <div class="controls secondary">
+        <label>Rate
+          <select id="rate">
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+          </select>
+        </label>
+        <label>Volume
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="1">
+        </label>
+        <button id="fullscreenBtn" type="button">Fullscreen</button>
+        <button id="pipBtn" type="button">PiP</button>
+      </div>
+
+      <div class="file-row">
+        <label class="file-btn">
+          Load MP4 <input id="file" type="file" accept="video/mp4,video/*" hidden>
+        </label>
+        <span id="fileName" class="file-name">No file selected</span>
+        <label class="file-btn small">
+          Subtitles (.vtt) <input id="subFile" type="file" accept=".vtt,text/vtt" hidden>
+        </label>
+      </div>
+      <p class="hint">The MP4 stays on your device. Nothing is uploaded or streamed.</p>
+    </section>
+
+    <aside class="panel">
+      <h2>Connection</h2>
+
+      <label>Transport
+        <select id="transport">
+          <option value="mqtt-direct">MQTT direct — no WebRTC (recommended in Iran)</option>
+          <option value="trystero-nostr">Trystero / Nostr — WebRTC, no setup</option>
+          <option value="trystero-mqtt">Trystero / MQTT — WebRTC signalling</option>
+          <option value="trystero-torrent">Trystero / BitTorrent trackers — WebRTC</option>
+          <option value="manual">Manual SDP — no signalling server (last resort)</option>
+        </select>
+      </label>
+
+      <label>Room code
+        <div class="row">
+          <input id="room" type="text" maxlength="24" spellcheck="false"
+                 placeholder="e.g. K7M2Q9XA" autocomplete="off">
+          <button id="genRoom" type="button">New</button>
+        </div>
+      </label>
+
+      <div class="row">
+        <button id="connectBtn" class="primary">Connect</button>
+        <button id="disconnectBtn" type="button">Disconnect</button>
+      </div>
+
+      <div id="status" class="status disconnected">Disconnected</div>
+
+      <div class="stats">
+        <div>Peer: <span id="peerState">none</span></div>
+        <div>Clock offset: <span id="offset">—</span></div>
+        <div>Drift: <span id="drift">—</span></div>
+      </div>
+
+      <div class="row">
+        <button id="resyncBtn" type="button">Resync to peer</button>
+        <button id="pushBtn" type="button">Push my state</button>
+      </div>
+
+      <details class="advanced">
+        <summary>Advanced / censorship workarounds</summary>
+
+        <label>Custom broker / relay URLs (one per line, wss:// only)
+          <textarea id="customRelays" rows="3"
+            placeholder="wss://broker.emqx.io:8084/mqtt&#10;wss://broker.hivemq.com:8001"></textarea>
+        </label>
+        <p class="hint">If empty, built-in public MQTT brokers are used for MQTT-direct. For Trystero, leaving this empty uses the strategy defaults.</p>
+
+        <label>ICE servers (JSON array)
+          <textarea id="iceServers" rows="5" spellcheck="false"></textarea>
+        </label>
+        <p class="hint">Used for WebRTC transports and manual SDP. Clear this to let Trystero use its built-in STUN list. Add your own TURN server if direct P2P fails.</p>
+
+        <label class="check">
+          <input type="checkbox" id="autoCorrect">
+          Gentle one-time correction if drift &gt; 0.75 s (experimental)
+        </label>
+      </details>
+    </aside>
+  </main>
+
+  <details id="manualPanel" class="manual-panel" hidden>
+    <summary>Manual SDP fallback — no signalling server</summary>
+    <p class="hint">Use this only if every signalling transport fails. Copy/paste the SDP through Google Meet chat. This still uses WebRTC, so a TURN server may be required on restrictive networks.</p>
+    <ol>
+      <li><b>Person A</b> clicks <em>Create offer</em>, copies the text, and sends it to Person B.</li>
+      <li><b>Person B</b> pastes it into <em>Remote SDP</em>, clicks <em>Set remote &amp; create answer</em>, and copies the answer back.</li>
+      <li><b>Person A</b> pastes the answer and clicks <em>Accept answer</em>.</li>
+    </ol>
+
+    <div class="row">
+      <button id="createOfferBtn" type="button">Create offer</button>
+      <button id="createAnswerBtn" type="button">Set remote &amp; create answer</button>
+      <button id="acceptAnswerBtn" type="button">Accept answer</button>
+    </div>
+
+    <label>My SDP — copy this
+      <textarea id="localSdp" rows="6" readonly spellcheck="false"></textarea>
+    </label>
+    <label>Remote SDP — paste here
+      <textarea id="remoteSdp" rows="6" spellcheck="false"></textarea>
+    </label>
+  </details>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
