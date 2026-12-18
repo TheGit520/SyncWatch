@@ -11,14 +11,9 @@
 <body>
   <div id="app">
     <video id="video" playsinline preload="metadata"></video>
-
-    <!-- Reaction overlay: above video, below subtitles and controls.
-         Rises from just above the control bar. -->
     <div id="reactionOverlay" aria-hidden="true"></div>
-
     <div id="subtitleOverlay" aria-live="off"></div>
 
-    <!-- Empty state -->
     <div id="emptyState">
       <div class="empty-content">
         <svg class="empty-icon" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -64,10 +59,10 @@
           <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z" fill="currentColor"/></svg>
         </button>
 
-        <button id="skipBackBtn" class="text-icon-btn" aria-label="Skip back 10 seconds">−10s</button>
-        <button id="skipForwardBtn" class="text-icon-btn" aria-label="Skip forward 10 seconds">+10s</button>
+        <button id="skipBackBtn" class="text-icon-btn desktop-only" aria-label="Skip back 10 seconds">−10s</button>
+        <button id="skipForwardBtn" class="text-icon-btn desktop-only" aria-label="Skip forward 10 seconds">+10s</button>
 
-        <div id="timeDisplay">
+        <div id="timeDisplay" class="desktop-only">
           <span id="currentTime">0:00</span>
           <span class="sep">/</span>
           <span id="totalTime">0:00</span>
@@ -75,7 +70,7 @@
 
         <div class="spacer"></div>
 
-        <button id="muteBtn" class="icon-btn" aria-label="Mute">
+        <button id="muteBtn" class="icon-btn desktop-only" aria-label="Mute">
           <svg class="icon-vol" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
             <path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -85,9 +80,9 @@
             <path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
           </svg>
         </button>
-        <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume">
+        <input id="volumeSlider" class="volume-slider desktop-only" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume">
 
-        <select id="rateSelect" class="rate-select" aria-label="Playback rate">
+        <select id="rateSelect" class="rate-select desktop-only" aria-label="Playback rate">
           <option value="0.5">0.5×</option>
           <option value="0.75">0.75×</option>
           <option value="1" selected>1×</option>
@@ -96,7 +91,13 @@
           <option value="2">2×</option>
         </select>
 
-        <!-- NEW: reaction button -->
+        <button id="ccBtn" class="icon-btn" aria-label="Subtitles">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <text x="12" y="15.5" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" font-family="system-ui,sans-serif">CC</text>
+          </svg>
+        </button>
+
         <button id="reactionBtn" class="icon-btn" aria-label="Reactions" aria-haspopup="true" aria-expanded="false" title="Reactions (R)">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -106,14 +107,7 @@
           </svg>
         </button>
 
-        <button id="ccBtn" class="icon-btn" aria-label="Subtitles">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
-            <text x="12" y="15.5" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" font-family="system-ui,sans-serif">CC</text>
-          </svg>
-        </button>
-
-        <button id="shortcutsBtn" class="icon-btn" aria-label="Keyboard shortcuts">
+        <button id="shortcutsBtn" class="icon-btn desktop-only" aria-label="Keyboard shortcuts">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
             <path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 14h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -128,19 +122,30 @@
             <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
+
+        <button id="overflowBtn" class="icon-btn mobile-only" aria-label="More controls" aria-haspopup="true" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="5" r="1.8" fill="currentColor"/>
+            <circle cx="12" cy="12" r="1.8" fill="currentColor"/>
+            <circle cx="12" cy="19" r="1.8" fill="currentColor"/>
+          </svg>
+        </button>
       </div>
     </div>
 
-    <!-- NEW: reaction picker panel (inside #app so it works in fullscreen) -->
+    <div id="overflowMenu" class="overflow-menu" hidden role="menu">
+      <button data-action="skipBack" role="menuitem">Skip −10s</button>
+      <button data-action="skipForward" role="menuitem">Skip +10s</button>
+      <button data-action="mute" role="menuitem">Mute / unmute</button>
+      <button data-action="shortcuts" role="menuitem">Keyboard shortcuts</button>
+    </div>
+
     <div id="reactionPanel" class="reaction-panel" hidden role="dialog" aria-label="Reactions">
       <div id="reactionRecent" class="reaction-recent" hidden></div>
       <div id="reactionGrid" class="reaction-grid" role="grid" aria-label="Emoji reactions"></div>
     </div>
 
-    <div id="dragOverlay" hidden>
-      <div class="drag-msg">Drop MP4 to load</div>
-    </div>
-
+    <div id="dragOverlay" hidden><div class="drag-msg">Drop MP4 to load</div></div>
     <div id="toast" role="status" aria-live="polite" hidden></div>
 
     <div id="debugPanel" hidden>
@@ -178,18 +183,15 @@
       <h2>Subtitles</h2>
       <button class="modal-close" aria-label="Close" data-close>×</button>
     </div>
-
     <div class="sub-section">
       <button id="loadSrtBtn" class="btn-primary">Load SRT…</button>
       <input id="srtInput" type="file" accept=".srt,text/plain" hidden>
       <p class="sub-note" id="subStatus">No subtitles loaded.</p>
     </div>
-
     <div class="sub-section" id="embeddedTracksSection" hidden>
       <h3>Embedded tracks</h3>
       <div id="embeddedTracksList" class="sub-list"></div>
     </div>
-
     <div class="sub-section">
       <h3>Timing offset <span class="sub-help">(local to this device)</span></h3>
       <div class="offset-stepper">
@@ -198,7 +200,6 @@
         <button id="offsetPlus" class="icon-btn" aria-label="Subtitles later">+0.5s</button>
       </div>
     </div>
-
     <div class="sub-section">
       <h3>Size</h3>
       <div class="segmented" role="group">
@@ -207,7 +208,6 @@
         <button data-size="large">L</button>
       </div>
     </div>
-
     <div class="sub-section">
       <h3>Position</h3>
       <div class="segmented" role="group">
@@ -222,57 +222,62 @@
       <h2>Connection</h2>
       <button class="modal-close" aria-label="Close" data-close>×</button>
     </div>
-
-    <label>Transport
+    <label>Method
       <select id="transportSelect">
-        <option value="mqtt-direct">MQTT direct — no WebRTC (best in Iran)</option>
-        <option value="trystero-nostr">Trystero / Nostr — WebRTC, no setup</option>
-        <option value="trystero-mqtt">Trystero / MQTT — WebRTC signalling</option>
-        <option value="trystero-torrent">Trystero / BitTorrent — WebRTC</option>
-        <option value="manual">Manual SDP — no signalling (last resort)</option>
+        <option value="mqtt-direct">MQTT direct — no WebRTC (default, best in Iran)</option>
+        <option value="manual-sdp">Manual SDP — serverless WebRTC (last resort)</option>
       </select>
     </label>
-
     <label>Room code
       <div class="row">
         <input id="roomInput" type="text" maxlength="24" spellcheck="false" autocomplete="off" placeholder="e.g. K7M2Q9XA">
         <button id="genRoomBtn" type="button" class="btn-ghost">New</button>
       </div>
     </label>
-
-    <div class="row">
+    <div class="row" id="connectRow">
       <button id="connectBtn" class="btn-primary">Connect</button>
       <button id="disconnectBtn" class="btn-ghost">Disconnect</button>
     </div>
 
-    <details class="advanced">
-      <summary>Advanced</summary>
-      <label>Custom broker / relay URLs (one per line, wss://)
-        <textarea id="customRelays" rows="3" spellcheck="false" placeholder="wss://broker.emqx.io:8084/mqtt"></textarea>
+    <details class="advanced" id="mqttSection">
+      <summary>MQTT brokers</summary>
+      <label>Broker URL(s), one per line
+        <textarea id="customRelays" rows="4" spellcheck="false"
+          placeholder="wss://broker.emqx.io:8084/mqtt&#10;wss://broker.hivemq.com:8001"></textarea>
       </label>
-      <label>ICE servers (JSON array)
-        <textarea id="iceServers" rows="5" spellcheck="false"></textarea>
-      </label>
+      <p class="sub-note">Tried top to bottom. Leave empty to use the built-in list. See the README for how to find and test a broker.</p>
     </details>
 
     <details id="manualPanel" class="advanced" hidden>
-      <summary>Manual SDP — no signalling server</summary>
-      <p class="sub-note">Copy/paste through Google Meet chat.</p>
+      <summary>Manual SDP — copy/paste through chat</summary>
+      <p class="sub-note">No signalling server. Uses WebRTC directly. May need a TURN server on restrictive networks.</p>
       <ol class="manual-steps">
-        <li><b>A:</b> Create offer → send to B.</li>
-        <li><b>B:</b> Paste into remote, create answer → send back.</li>
-        <li><b>A:</b> Paste answer, accept.</li>
+        <li><b>Person A:</b> click <b>Create offer</b>, copy the code, send to B.</li>
+        <li><b>Person B:</b> paste into <b>Remote</b>, click <b>Accept remote</b>, copy the answer back.</li>
+        <li><b>Person A:</b> paste the answer into <b>Remote</b>, click <b>Accept remote</b>.</li>
       </ol>
       <div class="row">
-        <button id="manualOfferBtn" type="button">Create offer</button>
-        <button id="manualAnswerBtn" type="button">Set remote & create answer</button>
-        <button id="manualAcceptBtn" type="button">Accept answer</button>
+        <button id="manualOfferBtn" type="button" class="btn-ghost">Create offer</button>
+        <button id="manualAcceptBtn" type="button" class="btn-ghost">Accept remote</button>
       </div>
-      <label>My SDP <textarea id="manualLocalSdp" rows="5" readonly spellcheck="false"></textarea></label>
-      <label>Remote SDP <textarea id="manualRemoteSdp" rows="5" spellcheck="false"></textarea></label>
+      <label>My SDP — copy this <textarea id="manualLocalSdp" rows="4" readonly spellcheck="false"></textarea></label>
+      <label>Remote SDP — paste here <textarea id="manualRemoteSdp" rows="4" spellcheck="false"></textarea></label>
+      <label>ICE servers (JSON, optional)
+        <textarea id="iceServers" rows="3" spellcheck="false"></textarea>
+      </label>
     </details>
 
     <div id="connectionStatus" class="conn-status">Disconnected</div>
+
+    <details class="advanced">
+      <summary>Help</summary>
+      <div class="help-body">
+        <p><b>MQTT direct</b> is the default and works without WebRTC. It connects both devices to a public MQTT-over-WebSocket broker. If the first broker is down, the app tries the next automatically.</p>
+        <p><b>What a broker URL looks like:</b> <code>wss://host:port/mqtt</code>. Examples that are commonly reachable: <code>wss://broker.hivemq.com:8001</code>, <code>wss://test.mosquitto.org:8081/mqtt</code>.</p>
+        <p><b>Test a broker before pasting it:</b> open <code>chrome://flags</code> or use the browser console: <code>new WebSocket('wss://your-broker/mqtt')</code> — if it doesn't error within a few seconds, it's reachable from your network.</p>
+        <p><b>Manual SDP</b> is a last resort. It's serverless but needs WebRTC, which may be filtered. Add a TURN server if direct fails.</p>
+      </div>
+    </details>
   </dialog>
 
   <script type="module" src="app.js"></script>
