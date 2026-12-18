@@ -12,6 +12,10 @@
   <div id="app">
     <video id="video" playsinline preload="metadata"></video>
 
+    <!-- Reaction overlay: above video, below subtitles and controls.
+         Rises from just above the control bar. -->
+    <div id="reactionOverlay" aria-hidden="true"></div>
+
     <div id="subtitleOverlay" aria-live="off"></div>
 
     <!-- Empty state -->
@@ -29,12 +33,10 @@
       </div>
     </div>
 
-    <!-- Big center play button (shown when paused & file loaded) -->
     <button id="centerPlay" class="center-play" aria-label="Play" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
     </button>
 
-    <!-- Top bar -->
     <header id="topBar" class="chrome">
       <div id="fileInfo">
         <span id="fileName" class="file-name">No file</span>
@@ -46,7 +48,6 @@
       </button>
     </header>
 
-    <!-- Bottom controls -->
     <div id="controls" class="chrome">
       <div id="seekBar" role="slider" aria-label="Seek" aria-valuemin="0" aria-valuemax="1000" tabindex="0">
         <div id="seekTrack">
@@ -95,6 +96,16 @@
           <option value="2">2×</option>
         </select>
 
+        <!-- NEW: reaction button -->
+        <button id="reactionBtn" class="icon-btn" aria-label="Reactions" aria-haspopup="true" aria-expanded="false" title="Reactions (R)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <circle cx="9" cy="10" r="1.1" fill="currentColor"/>
+            <circle cx="15" cy="10" r="1.1" fill="currentColor"/>
+            <path d="M8 14.2c1 1.6 2.5 2.5 4 2.5s3-0.9 4-2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+
         <button id="ccBtn" class="icon-btn" aria-label="Subtitles">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -120,15 +131,18 @@
       </div>
     </div>
 
-    <!-- Drag overlay -->
+    <!-- NEW: reaction picker panel (inside #app so it works in fullscreen) -->
+    <div id="reactionPanel" class="reaction-panel" hidden role="dialog" aria-label="Reactions">
+      <div id="reactionRecent" class="reaction-recent" hidden></div>
+      <div id="reactionGrid" class="reaction-grid" role="grid" aria-label="Emoji reactions"></div>
+    </div>
+
     <div id="dragOverlay" hidden>
       <div class="drag-msg">Drop MP4 to load</div>
     </div>
 
-    <!-- Toast -->
     <div id="toast" role="status" aria-live="polite" hidden></div>
 
-    <!-- Debug panel (only with ?debug=1) -->
     <div id="debugPanel" hidden>
       <div><span>offset</span><b id="dbgOffset">—</b></div>
       <div><span>drift</span><b id="dbgDrift">—</b></div>
@@ -138,10 +152,8 @@
     </div>
   </div>
 
-  <!-- Hidden file input -->
   <input id="fileInput" type="file" accept="video/mp4,video/*" hidden>
 
-  <!-- Keyboard shortcuts dialog -->
   <dialog id="shortcutsDialog" class="modal">
     <div class="modal-head">
       <h2>Keyboard shortcuts</h2>
@@ -155,12 +167,12 @@
       <dt><kbd>M</kbd></dt><dd>Mute / unmute</dd>
       <dt><kbd>F</kbd></dt><dd>Fullscreen</dd>
       <dt><kbd>C</kbd></dt><dd>Toggle subtitles</dd>
+      <dt><kbd>R</kbd></dt><dd>Reactions picker</dd>
       <dt><kbd>S</kbd></dt><dd>Resync to peer</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
   </dialog>
 
-  <!-- Subtitles dialog -->
   <dialog id="subtitleDialog" class="modal">
     <div class="modal-head">
       <h2>Subtitles</h2>
@@ -205,7 +217,6 @@
     </div>
   </dialog>
 
-  <!-- Connection dialog -->
   <dialog id="connectionDialog" class="modal">
     <div class="modal-head">
       <h2>Connection</h2>
