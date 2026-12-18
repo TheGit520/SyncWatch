@@ -48,6 +48,16 @@ const BROADCAST_DEDUPE_MS = 150;
 
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
+// Reactions — exact 3×10 grid, do not reorder.
+const REACTIONS = [
+  '😀', '😁', '😊', '😍', '😘', '🤭', '🤣', '🥹', '🥲', '🥺',
+  '😈', '🤤', '🫣', '😑', '😵‍💫', '😱', '🤯', '😫', '😭', '😡',
+  '❤️‍🔥', '💖', '🫀', '🦋', '💋', '🫦', '💤', '🍽', '👍', '❓',
+];
+
+const REACTION_RATE_MS = 250;
+const REACTION_MAX_CONCURRENT = 15;
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -65,6 +75,9 @@ const state = {
   peerFileName: '',
   lastPeerSeen: 0,
   connectionState: 'offline', // 'offline' | 'connecting' | 'waiting' | 'connected' | 'reconnecting' | 'error'
+  lastReactionTime: 0,
+  reactionPanelOpen: false,
+  reactionNodes: [],   // { el, id } — active reactions on screen
 
   peerOffset: 0,
   offsetReady: false,
@@ -285,6 +298,7 @@ function handleMessage (msg) {
     case 'state':           onRemoteState(msg); break;
     case 'file-info':       onPeerFileInfo(msg); break;
     case 'subtitle':        onRemoteSubtitle(msg); break;
+    case 'reaction':        onRemoteReaction(msg); break;
     case 'subtitle-request': sendLocalSubtitle(); break;
     default:                console.debug('[msg] unknown', msg.type);
   }
@@ -1501,6 +1515,16 @@ function bindKeyboard () {
         e.preventDefault();
         openDialog('shortcutsDialog');
         break;
+      case 'r': case 'R':
+        e.preventDefault();
+        toggleReactionPanel();
+        break;
+      case 'Escape':
+        if (!$('reactionPanel').hidden) {
+          e.preventDefault();
+          closeReactionPanel();
+        }
+        break;
     }
   });
 }
@@ -1578,6 +1602,8 @@ function bindControls () {
 
   $('playBtn').addEventListener('click', togglePlay);
   $('centerPlay').addEventListener('click', togglePlay);
+
+  $('reactionBtn').addEventListener('click', toggleReactionPanel);
 
   $('skipBackBtn').addEventListener('click', () => skipRelative(-10));
   $('skipForwardBtn').addEventListener('click', () => skipRelative(10));
@@ -1796,6 +1822,7 @@ function init () {
     updateDebugPanel();
   }
 
+  initReactions();
   setInterval(sendHeartbeat, HEARTBEAT_MS);
 
   window.addEventListener('beforeunload', () => {
@@ -1805,6 +1832,349 @@ function init () {
 }
 
 init();
+
+// ============================================================================
+// Reactions — live emoji overlay
+// ============================================================================
+//
+// Message format on the existing channel:
+//   { type: "reaction", emoji, sentAtUtc, id }
+//
+// - id is generated per userReact() call; used for dedupe on both sides.
+// - sentAtUtc is informational (sender's local Date.now()); not needed to
+//   render. Clock-offset machinery is not required for rendering since the
+//   render is purely local on receipt. The message is still timestamped so
+//   it matches the other event shapes and could be interpreted via
+//   peerToLocal() if ever needed.
+// - No queueing on disconnect. If the channel is not ready, reactions are
+//   dropped. Never replayed.
+// - Animations are deterministic per id so both screens look identical.
+
+// ---------------------------------------------------------------------------
+// Deterministic per-id parameters
+// ---------------------------------------------------------------------------
+
+function hashToUnit (str) {
+  // FNV-1a -> 0..1
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+function reactionParams (id) {
+  const seed = hashToUnit(id);
+  return {
+    dur:    2500 + seed * 600,                       // 2.5 – 3.1 s
+    rise:   -(180 + seed * 80),                      // -180 – -260 px
+    sway:   (hashToUnit(id + 's') - 0.5) * 50,       // ±25 px
+    rot:    (hashToUnit(id + 'r') - 0.5) * 24,       // ±12 deg
+    startX: 30 + hashToUnit(id + 'x') * 40,          // 30 – 70 %
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function syncReactionOverlayZ () {
+  // Reactions are normally below subtitles/controls (z=4). When the empty
+  // state is visible (file not yet loaded) we raise them above it so a
+  // peer's reaction is still visible.
+  const overlay = $('reactionOverlay');
+  const emptyVisible = !$('emptyState').classList.contains('hidden');
+  overlay.classList.toggle('elevated', emptyVisible);
+}
+
+function renderReaction ({ emoji, id }) {
+  const overlay = $('reactionOverlay');
+  syncReactionOverlayZ();
+
+  // Cap concurrent reactions. Oldest fades early.
+  while (state.reactionNodes.length >= REACTION_MAX_CONCURRENT) {
+    const old = state.reactionNodes.shift();
+    old.el.remove();
+  }
+
+  const el = document.createElement('div');
+  el.className = 'reaction';
+  el.textContent = emoji;
+  el.setAttribute('aria-hidden', 'true');
+
+  const p = reactionParams(id);
+  el.style.setProperty('--x', `${p.startX}%`);
+  el.style.setProperty('--rise', `${p.rise}px`);
+  el.style.setProperty('--sway', `${p.sway}px`);
+  el.style.setProperty('--rot', `${p.rot}deg`);
+  el.style.setProperty('--dur', `${p.dur}ms`);
+
+  overlay.appendChild(el);
+  const entry = { el, id };
+  state.reactionNodes.push(entry);
+
+  const cleanup = () => {
+    el.remove();
+    const idx = state.reactionNodes.indexOf(entry);
+    if (idx >= 0) state.reactionNodes.splice(idx, 1);
+  };
+  el.addEventListener('animationend', cleanup, { once: true });
+  // Safety net if animationend is missed (reduced motion, tab throttling).
+  setTimeout(cleanup, p.dur + 500);
+}
+
+// ---------------------------------------------------------------------------
+// Send / receive
+// ---------------------------------------------------------------------------
+
+function userReact (emoji) {
+  if (!REACTIONS.includes(emoji)) return;
+
+  // Per-user rate limit.
+  const t = performance.now();
+  if (t - state.lastReactionTime < REACTION_RATE_MS) return;
+  state.lastReactionTime = t;
+
+  const id = randomId();
+  // Prevent any theoretical self-redelivery from double-rendering.
+  state.seen.add(id);
+
+  // Optimistic render — sender sees it immediately.
+  renderReaction({ emoji, id });
+
+  // Broadcast on the existing channel. Silently dropped if offline —
+  // never queued.
+  if (state.transport) {
+    send({ type: 'reaction', emoji, sentAtUtc: now(), id });
+  }
+
+  // Update local recent list (not synced).
+  addRecentReaction(emoji);
+}
+
+function onRemoteReaction (msg) {
+  if (!msg || typeof msg.emoji !== 'string' || typeof msg.id !== 'string') return;
+  if (!REACTIONS.includes(msg.emoji)) return; // ignore anything outside the palette
+  if (state.seen.has(msg.id)) return;
+  state.seen.add(msg.id);
+  renderReaction({ emoji: msg.emoji, id: msg.id });
+}
+
+// ---------------------------------------------------------------------------
+// Recent reactions (per-device, localStorage)
+// ---------------------------------------------------------------------------
+
+function getRecentReactions () {
+  try {
+    const raw = localStorage.getItem('sw.recentReactions');
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter(e => REACTIONS.includes(e)).slice(0, 4) : [];
+  } catch {
+    return [];
+  }
+}
+
+function addRecentReaction (emoji) {
+  const list = getRecentReactions().filter(e => e !== emoji);
+  list.unshift(emoji);
+  if (list.length > 4) list.length = 4;
+  try { localStorage.setItem('sw.recentReactions', JSON.stringify(list)); } catch {}
+  renderRecentReactions(list);
+}
+
+function renderRecentReactions (list) {
+  const container = $('reactionRecent');
+  if (!list.length) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+  container.hidden = false;
+  container.innerHTML = '';
+  for (const emoji of list) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'reaction-recent-cell';
+    btn.textContent = emoji;
+    btn.setAttribute('aria-label', `Send ${emoji}`);
+    btn.addEventListener('click', () => {
+      userReact(emoji);
+      closeReactionPanel();
+    });
+    container.appendChild(btn);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Picker panel
+// ---------------------------------------------------------------------------
+
+function buildReactionGrid () {
+  const grid = $('reactionGrid');
+  grid.innerHTML = '';
+  REACTIONS.forEach((emoji, idx) => {
+    const cell = document.createElement('button');
+    cell.type = 'button';
+    cell.className = 'reaction-cell';
+    cell.textContent = emoji;
+    cell.dataset.idx = String(idx);
+    cell.dataset.emoji = emoji;
+    cell.setAttribute('aria-label', `Send ${emoji}`);
+    cell.addEventListener('click', () => {
+      userReact(emoji);
+      closeReactionPanel();
+    });
+    grid.appendChild(cell);
+  });
+}
+
+function positionReactionPanel () {
+  const panel = $('reactionPanel');
+  const btn = $('reactionBtn');
+  if (!panel || !btn) return;
+
+  const btnRect = btn.getBoundingClientRect();
+  const appRect = $('app').getBoundingClientRect();
+
+  // Anchor panel above the button, right-aligned with it.
+  const right = Math.max(8, appRect.right - btnRect.right);
+  const bottom = Math.max(8, appRect.bottom - btnRect.top + 8);
+
+  panel.style.right = `${right}px`;
+  panel.style.bottom = `${bottom}px`;
+  // Clear the CSS defaults that get overridden by inline styles.
+  panel.style.left = 'auto';
+}
+
+function outsideReactionPanelClick (e) {
+  const panel = $('reactionPanel');
+  const btn = $('reactionBtn');
+  if (panel.contains(e.target) || btn.contains(e.target)) return;
+  closeReactionPanel();
+}
+
+function openReactionPanel () {
+  const panel = $('reactionPanel');
+  if (!panel.hidden) return;
+
+  renderRecentReactions(getRecentReactions());
+  positionReactionPanel();
+
+  panel.hidden = false;
+  state.reactionPanelOpen = true;
+  $('reactionBtn').setAttribute('aria-expanded', 'true');
+
+  // Focus first cell for keyboard users.
+  const first = panel.querySelector('.reaction-cell');
+  if (first) first.focus();
+
+  document.addEventListener('pointerdown', outsideReactionPanelClick, true);
+
+  // Auto-close if focus leaves the panel entirely (Tab out).
+  panel.addEventListener('focusout', onPanelFocusOut);
+}
+
+function onPanelFocusOut () {
+  requestAnimationFrame(() => {
+    const panel = $('reactionPanel');
+    if (panel.hidden) return;
+    if (!panel.contains(document.activeElement)) {
+      closeReactionPanel();
+    }
+  });
+}
+
+function closeReactionPanel () {
+  const panel = $('reactionPanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  state.reactionPanelOpen = false;
+  $('reactionBtn').setAttribute('aria-expanded', 'false');
+  document.removeEventListener('pointerdown', outsideReactionPanelClick, true);
+  panel.removeEventListener('focusout', onPanelFocusOut);
+
+  // Return focus to the button if it was inside the panel.
+  if (panel.contains(document.activeElement)) {
+    $('reactionBtn').focus();
+  }
+}
+
+function toggleReactionPanel () {
+  if ($('reactionPanel').hidden) openReactionPanel();
+  else closeReactionPanel();
+}
+
+// ---------------------------------------------------------------------------
+// Grid keyboard navigation
+// ---------------------------------------------------------------------------
+
+function setupReactionPanelKeyboard () {
+  const panel = $('reactionPanel');
+  panel.addEventListener('keydown', e => {
+    const grid = $('reactionGrid');
+    const cells = [...grid.querySelectorAll('.reaction-cell')];
+    if (!cells.length) return;
+
+    const currentIdx = cells.indexOf(document.activeElement);
+    if (currentIdx < 0) {
+      // Focus is on a recent cell or the panel container — let Enter/Space
+      // and arrows fall through to the browser / main handler.
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeReactionPanel();
+      }
+      return;
+    }
+
+    const cols = getComputedStyle(grid).gridTemplateColumns
+      .split(' ').filter(Boolean).length || 10;
+
+    let next = currentIdx;
+    switch (e.key) {
+      case 'ArrowLeft':  next = currentIdx - 1; break;
+      case 'ArrowRight': next = currentIdx + 1; break;
+      case 'ArrowUp':    next = currentIdx - cols; break;
+      case 'ArrowDown':  next = currentIdx + cols; break;
+      case 'Home':       next = 0; break;
+      case 'End':        next = cells.length - 1; break;
+      case ' ':
+      case 'Enter':
+        // Trigger the button click ourselves and stop the event so the
+        // document-level Space handler (play/pause) doesn't also fire.
+        e.preventDefault();
+        e.stopPropagation();
+        cells[currentIdx].click();
+        return;
+      case 'Escape':
+        e.preventDefault();
+        e.stopPropagation();
+        closeReactionPanel();
+        return;
+      default:
+        return;
+    }
+
+    if (next >= 0 && next < cells.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      cells[next].focus();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Init
+// ---------------------------------------------------------------------------
+
+function initReactions () {
+  buildReactionGrid();
+  renderRecentReactions(getRecentReactions());
+  setupReactionPanelKeyboard();
+  syncReactionOverlayZ();
+}
 
 // Debug handle
 window.SW = state;
