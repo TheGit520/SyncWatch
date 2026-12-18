@@ -404,7 +404,15 @@ button { cursor: pointer; touch-action: manipulation; }
   min-height: var(--touch);
   cursor: pointer;
   transition: background var(--t-fast) ease, border-color var(--t-fast) ease;
+
+  /* --- width fix: shrink the box to the selected value --- */
+  field-sizing: content;   /* Chromium 123+, Safari 26+ */
+  min-width: 3.5ch;        /* don't let it collapse to just the arrow */
+  text-align: right;       /* Firefox fallback — hugs the arrow instead */
+  padding-left: 2px;       /* trim the gap on the value side */
+  padding-right: 6px;
 }
+
 .rate-select:hover { background: rgba(255, 255, 255, 0.1); color: var(--text); }
 .rate-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .rate-select option { background: var(--surface-2); color: var(--text); }
