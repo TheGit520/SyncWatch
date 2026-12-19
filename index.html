@@ -54,32 +54,26 @@
       </div>
 
       <div id="controlRow">
+        <!-- Reordered play cluster: skipBack → play → skipForward -->
+        <button id="skipBackBtn" class="text-icon-btn desktop-only" aria-label="Skip back 10 seconds">−10s</button>
+
         <button id="playBtn" class="icon-btn" aria-label="Play">
           <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
           <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z" fill="currentColor"/></svg>
         </button>
 
-        <button id="skipBackBtn" class="text-icon-btn desktop-only" aria-label="Skip back 10 seconds">−10s</button>
         <button id="skipForwardBtn" class="text-icon-btn desktop-only" aria-label="Skip forward 10 seconds">+10s</button>
 
-        <div id="timeDisplay" class="desktop-only">
+        <div class="spacer"></div>
+
+        <!-- Time display: absolutely centered over the control row -->
+        <div id="timeDisplay">
           <span id="currentTime">0:00</span>
           <span class="sep">/</span>
           <span id="totalTime">0:00</span>
         </div>
 
-        <div class="spacer"></div>
-
-        <button id="muteBtn" class="icon-btn desktop-only" aria-label="Mute">
-          <svg class="icon-vol" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
-            <path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          </svg>
-          <svg class="icon-mute" viewBox="0 0 24 24" aria-hidden="true" hidden>
-            <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
-            <path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          </svg>
-        </button>
+        <!-- Remaining controls stay where they are -->
         <input id="volumeSlider" class="volume-slider desktop-only" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume">
 
         <select id="rateSelect" class="rate-select desktop-only" aria-label="Playback rate">
@@ -107,13 +101,6 @@
           </svg>
         </button>
 
-        <button id="shortcutsBtn" class="icon-btn desktop-only" aria-label="Keyboard shortcuts">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
-            <path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 14h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-        </button>
-
         <button id="fsBtn" class="icon-btn" aria-label="Fullscreen">
           <svg class="icon-fs" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -133,15 +120,13 @@
       </div>
     </div>
 
+    <!-- Overflow menu (mobile only). Mute and shortcuts items removed. -->
     <div id="overflowMenu" class="overflow-menu" hidden role="menu">
       <button data-action="skipBack" role="menuitem">Skip −10s</button>
       <button data-action="skipForward" role="menuitem">Skip +10s</button>
-      <button data-action="mute" role="menuitem">Mute / unmute</button>
-      <button data-action="shortcuts" role="menuitem">Keyboard shortcuts</button>
     </div>
 
     <div id="reactionPanel" class="reaction-panel" hidden role="dialog" aria-label="Reactions">
-      <div id="reactionRecent" class="reaction-recent" hidden></div>
       <div id="reactionGrid" class="reaction-grid" role="grid" aria-label="Emoji reactions"></div>
     </div>
 
@@ -224,8 +209,7 @@
     </div>
     <label>Method
       <select id="transportSelect">
-        <option value="mqtt-direct">MQTT direct — no WebRTC (default, best in Iran)</option>
-        <option value="manual-sdp">Manual SDP — serverless WebRTC (last resort)</option>
+        <option value="mqtt-direct">MQTT direct — no WebRTC (best in Iran)</option>
       </select>
     </label>
     <label>Room code
@@ -243,41 +227,11 @@
       <summary>MQTT brokers</summary>
       <label>Broker URL(s), one per line
         <textarea id="customRelays" rows="4" spellcheck="false"
-          placeholder="wss://broker.emqx.io:8084/mqtt&#10;wss://broker.hivemq.com:8001"></textarea>
-      </label>
-      <p class="sub-note">Tried top to bottom. Leave empty to use the built-in list. See the README for how to find and test a broker.</p>
-    </details>
-
-    <details id="manualPanel" class="advanced" hidden>
-      <summary>Manual SDP — copy/paste through chat</summary>
-      <p class="sub-note">No signalling server. Uses WebRTC directly. May need a TURN server on restrictive networks.</p>
-      <ol class="manual-steps">
-        <li><b>Person A:</b> click <b>Create offer</b>, copy the code, send to B.</li>
-        <li><b>Person B:</b> paste into <b>Remote</b>, click <b>Accept remote</b>, copy the answer back.</li>
-        <li><b>Person A:</b> paste the answer into <b>Remote</b>, click <b>Accept remote</b>.</li>
-      </ol>
-      <div class="row">
-        <button id="manualOfferBtn" type="button" class="btn-ghost">Create offer</button>
-        <button id="manualAcceptBtn" type="button" class="btn-ghost">Accept remote</button>
-      </div>
-      <label>My SDP — copy this <textarea id="manualLocalSdp" rows="4" readonly spellcheck="false"></textarea></label>
-      <label>Remote SDP — paste here <textarea id="manualRemoteSdp" rows="4" spellcheck="false"></textarea></label>
-      <label>ICE servers (JSON, optional)
-        <textarea id="iceServers" rows="3" spellcheck="false"></textarea>
+          placeholder="wss://broker.hivemq.com:8001&#10;wss://broker.emqx.io:8084/mqtt"></textarea>
       </label>
     </details>
 
     <div id="connectionStatus" class="conn-status">Disconnected</div>
-
-    <details class="advanced">
-      <summary>Help</summary>
-      <div class="help-body">
-        <p><b>MQTT direct</b> is the default and works without WebRTC. It connects both devices to a public MQTT-over-WebSocket broker. If the first broker is down, the app tries the next automatically.</p>
-        <p><b>What a broker URL looks like:</b> <code>wss://host:port/mqtt</code>. Examples that are commonly reachable: <code>wss://broker.hivemq.com:8001</code>, <code>wss://test.mosquitto.org:8081/mqtt</code>.</p>
-        <p><b>Test a broker before pasting it:</b> open <code>chrome://flags</code> or use the browser console: <code>new WebSocket('wss://your-broker/mqtt')</code> — if it doesn't error within a few seconds, it's reachable from your network.</p>
-        <p><b>Manual SDP</b> is a last resort. It's serverless but needs WebRTC, which may be filtered. Add a TURN server if direct fails.</p>
-      </div>
-    </details>
   </dialog>
 
   <script type="module" src="app.js"></script>
