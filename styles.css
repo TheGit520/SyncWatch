@@ -542,31 +542,6 @@ button { cursor: pointer; touch-action: manipulation; }
   animation: popoverIn 180ms ease;
 }
 
-.reaction-recent {
-  display: flex;
-  gap: var(--space-1);
-  padding-bottom: var(--space-2);
-  margin-bottom: var(--space-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.reaction-recent-cell {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px; height: 44px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font-size: 22px;
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background var(--t-fast) ease, transform var(--t-fast) ease;
-}
-.reaction-recent-cell:hover { background: var(--surface-3); transform: scale(1.08); }
-.reaction-recent-cell:active { transform: scale(0.94); }
-.reaction-recent-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
 .reaction-grid {
   display: grid;
   grid-template-columns: repeat(10, 40px);
@@ -606,10 +581,6 @@ button { cursor: pointer; touch-action: manipulation; }
     width: auto;
     height: var(--touch);
     font-size: 26px;
-  }
-  .reaction-recent-cell {
-    width: var(--touch);
-    height: var(--touch);
   }
 }
 
@@ -924,8 +895,9 @@ kbd {
    Telegram animated emoji — picker cells, preview, overlay
    ========================================================================== */
 
-#reactionOverlay { --reaction-size: clamp(40px, 5vw, 56px); }
-@media (max-width: 640px) { #reactionOverlay { --reaction-size: clamp(36px, 9vw, 48px); } }
+/* Overlay: ~64–80 px desktop, ~56–64 px phone. */
+#reactionOverlay { --reaction-size: clamp(64px, 7vw, 80px); }
+@media (max-width: 640px) { #reactionOverlay { --reaction-size: clamp(56px, 14vw, 64px); } }
 
 /* Wrapper is sized; art lives inside. Keyframes are unchanged. */
 .reaction {
@@ -944,12 +916,12 @@ kbd {
 .reaction-cell-inner {
   display: inline-flex; align-items: center; justify-content: center;
   width: 100%; height: 100%;
-  font-size: 24px; line-height: 1;
+  font-size: 26px; line-height: 1;
   pointer-events: none;
   transition: opacity 120ms ease;
 }
 .reaction-cell-inner img {
-  width: 82%; height: 82%; object-fit: contain;
+  width: 92%; height: 92%; object-fit: contain;
   pointer-events: none; -webkit-user-drag: none;
 }
 .reaction-cell.previewing .reaction-cell-inner { opacity: 0; }
@@ -959,10 +931,6 @@ kbd {
   pointer-events: none;
 }
 .reaction-preview svg { width: 90%; height: 90%; display: block; }
-
-/* Recent row cells reuse .reaction-cell-inner sizing */
-.reaction-recent-cell .reaction-cell-inner { font-size: 22px; }
-.reaction-recent-cell .reaction-cell-inner img { width: 78%; height: 78%; }
 
 @media (prefers-reduced-motion: reduce) {
   .reaction-cell-inner { transition: none; }
