@@ -1478,6 +1478,49 @@ function bindAutoHide () {
   video.addEventListener('pause', () => { clearTimeout(chromeTimer); document.body.classList.remove('chrome-hidden'); });
 }
 
+// ============================================================================
+// NEW: mobile tap-to-reveal
+// When controls are hidden, the first tap on the video only reveals them.
+// When controls are visible, taps behave exactly as before (toggle play/pause).
+// Desktop (pointerType === 'mouse') is unaffected — hover already reveals
+// controls, and mouse clicks toggle as before.
+// ============================================================================
+
+let tapConsumedChrome = false;
+let tapResetTimer = null;
+
+function bindVideoClick () {
+  // Capture the chrome-hidden state at pointerdown, BEFORE the document-level
+  // pointerdown handler (showChrome) removes the class. Video's pointerdown
+  // fires first because it's the event target; document's fires during bubble.
+  video.addEventListener('pointerdown', e => {
+    tapConsumedChrome =
+      document.body.classList.contains('chrome-hidden') &&
+      e.pointerType !== 'mouse';  // mouse/hover users keep click-to-toggle
+    clearTimeout(tapResetTimer);
+    if (tapConsumedChrome) {
+      // Safety: if click never fires (pointercancel, gesture cancel), don't
+      // eat the next legitimate click.
+      tapResetTimer = setTimeout(() => { tapConsumedChrome = false; }, 500);
+    }
+  });
+
+  video.addEventListener('pointercancel', () => {
+    tapConsumedChrome = false;
+    clearTimeout(tapResetTimer);
+  });
+
+  video.addEventListener('click', () => {
+    if (tapConsumedChrome) {
+      // Tap was consumed by the reveal — do not toggle playback.
+      tapConsumedChrome = false;
+      clearTimeout(tapResetTimer);
+      return;
+    }
+    togglePlay();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------
@@ -1574,7 +1617,6 @@ function bindVideoEvents () {
     }
   });
   video.addEventListener('error', () => { toast('Video error — this MP4 may use an unsupported codec'); });
-  video.addEventListener('click', togglePlay);
 }
 
 function onLoadedMetadata () {
@@ -1899,6 +1941,7 @@ function init () {
   bindKeyboard();
   bindAutoHide();
   bindDragAndDrop();
+  bindVideoClick();
   buildReactionGrid();
   renderRecentReactions(getRecentReactions());
   setupReactionPanelKeyboard();
