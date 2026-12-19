@@ -1095,7 +1095,7 @@ const LOTTIE_BASE = 'assets/emoji/lottie/';
 const MAX_LOTTIE_REACTIONS = 10;      // scaled with the lifetime bump
 const THUMB_SIZE = 128;              // px, square
 const THUMB_FRAME_RATIO = 0.45;      // settled pose, not the blank frame 0
-const THUMB_STORE_KEY = 'sw.emojiThumbs.v3';
+const THUMB_STORE_KEY = 'sw.emojiThumbs.v4';
 const PREVIEW_HOVER_MS = 120;
 const PREVIEW_HOLD_MS = 350;
 
