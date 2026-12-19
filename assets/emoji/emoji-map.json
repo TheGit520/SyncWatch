@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "generated": "2026-12-19T12:12:48.920Z",
+  "version": 3,
+  "generated": "2026-12-19T18:53:06.477Z",
   "source": {
     "name": "Telemoji (mirror of Telegram AnimatedEmojies pack)",
     "repo": "https://github.com/saeedtahmtan/telemoji",
@@ -12,181 +12,211 @@
       "code": "1f600",
       "file": "1f600.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😁": {
       "code": "1f601",
       "file": "1f601.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😊": {
       "code": "1f60a",
       "file": "1f60a.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😍": {
       "code": "1f60d",
       "file": "1f60d.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😘": {
       "code": "1f618",
       "file": "1f618.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🤭": {
       "code": "1f92d",
       "file": "1f92d.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🤣": {
       "code": "1f923",
       "file": "1f923.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🥹": {
       "code": "1f979",
       "file": "1f979.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🥲": {
       "code": "1f972",
       "file": "1f972.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🥺": {
       "code": "1f97a",
       "file": "1f97a.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😈": {
       "code": "1f608",
       "file": "1f608.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🤤": {
       "code": "1f924",
       "file": "1f924.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🫣": {
       "code": "1fae3",
       "file": "1fae3.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😑": {
       "code": "1f611",
       "file": "1f611.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😵‍💫": {
       "code": "1f635-200d-1f4ab",
       "file": "1f635-200d-1f4ab.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😱": {
       "code": "1f631",
       "file": "1f631.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🤯": {
       "code": "1f92f",
       "file": "1f92f.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😫": {
       "code": "1f62b",
       "file": "1f62b.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😭": {
       "code": "1f62d",
       "file": "1f62d.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "😡": {
       "code": "1f621",
       "file": "1f621.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "❤️‍🔥": {
       "code": "2764-200d-1f525",
       "file": "2764-200d-1f525.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "💖": {
       "code": "1f496",
       "file": "1f496.json",
       "hasLottie": true,
-      "webp": null
-    },
-    "🫀": {
-      "code": "1fac0",
-      "file": null,
-      "hasLottie": false,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🦋": {
       "code": "1f98b",
       "file": "1f98b.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "💋": {
       "code": "1f48b",
       "file": "1f48b.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🫦": {
       "code": "1fae6",
       "file": "1fae6.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "💤": {
       "code": "1f4a4",
       "file": "1f4a4.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "🍽": {
       "code": "1f37d",
       "file": "1f37d.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
+    },
+    "🧻": {
+      "code": "1f9fb",
+      "file": "1f9fb.json",
+      "hasLottie": true,
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "👍": {
       "code": "1f44d",
       "file": "1f44d.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     },
     "❓": {
       "code": "2753",
       "file": "2753.json",
       "hasLottie": true,
-      "webp": null
+      "webp": null,
+      "thumbFrameRatio": 0.9
     }
   }
 }
