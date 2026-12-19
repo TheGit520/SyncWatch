@@ -919,3 +919,51 @@ kbd {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ==========================================================================
+   Telegram animated emoji — picker cells, preview, overlay
+   ========================================================================== */
+
+#reactionOverlay { --reaction-size: clamp(40px, 5vw, 56px); }
+@media (max-width: 640px) { #reactionOverlay { --reaction-size: clamp(36px, 9vw, 48px); } }
+
+/* Wrapper is sized; art lives inside. Keyframes are unchanged. */
+.reaction {
+  width: var(--reaction-size);
+  height: var(--reaction-size);
+  display: grid;
+  place-items: center;
+  font-size: inherit;
+}
+.reaction-glyph { font-size: calc(var(--reaction-size) * 0.92); line-height: 1; }
+.reaction-holder,
+.reaction-holder svg { width: 100%; height: 100%; display: block; }
+
+/* Grid cell: thumbnail (or system glyph) + optional live preview on intent */
+.reaction-cell { position: relative; overflow: hidden; }
+.reaction-cell-inner {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%;
+  font-size: 24px; line-height: 1;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.reaction-cell-inner img {
+  width: 82%; height: 82%; object-fit: contain;
+  pointer-events: none; -webkit-user-drag: none;
+}
+.reaction-cell.previewing .reaction-cell-inner { opacity: 0; }
+.reaction-preview {
+  position: absolute; inset: 0;
+  display: grid; place-items: center;
+  pointer-events: none;
+}
+.reaction-preview svg { width: 90%; height: 90%; display: block; }
+
+/* Recent row cells reuse .reaction-cell-inner sizing */
+.reaction-recent-cell .reaction-cell-inner { font-size: 22px; }
+.reaction-recent-cell .reaction-cell-inner img { width: 78%; height: 78%; }
+
+@media (prefers-reduced-motion: reduce) {
+  .reaction-cell-inner { transition: none; }
+}
