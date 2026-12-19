@@ -40,10 +40,10 @@ const BROADCAST_DEDUPE_MS = 150;
 const REACTIONS = [
   '😀', '😁', '😊', '😍', '😘', '🤭', '🤣', '🥹', '🥲', '🥺',
   '😈', '🤤', '🫣', '😑', '😵‍💫', '😱', '🤯', '😫', '😭', '😡',
-  '❤️‍🔥', '💖', '🫀', '🦋', '💋', '🫦', '💤', '🍽', '👍', '❓',
+  '❤️‍🔥', '💖', '🦋', '💋', '🫦', '💤', '🍽', '🧻', '👍', '❓',
 ];
 const REACTION_RATE_MS = 250;
-const REACTION_MAX_CONCURRENT = 15;
+const REACTION_MAX_CONCURRENT = 20;   // bumped for the longer lifetime
 
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
@@ -1092,10 +1092,10 @@ function updateOffsetUI () {
 
 const EMOJI_MAP_URL = 'assets/emoji/emoji-map.json';
 const LOTTIE_BASE = 'assets/emoji/lottie/';
-const MAX_LOTTIE_REACTIONS = 8;
+const MAX_LOTTIE_REACTIONS = 10;      // scaled with the lifetime bump
 const THUMB_SIZE = 128;              // px, square
 const THUMB_FRAME_RATIO = 0.45;      // settled pose, not the blank frame 0
-const THUMB_STORE_KEY = 'sw.emojiThumbs.v2';
+const THUMB_STORE_KEY = 'sw.emojiThumbs.v3';
 const PREVIEW_HOVER_MS = 120;
 const PREVIEW_HOLD_MS = 350;
 
@@ -1119,8 +1119,8 @@ function hashToUnit (str) {
 function reactionParams (id) {
   const seed = hashToUnit(id);
   return {
-    dur: 2500 + seed * 600,
-    rise: -(180 + seed * 80),
+    dur: 4000 + seed * 500,          // 4.0 – 4.5 s total on screen
+    rise: -(180 + seed * 80),        // drift distance unchanged
     sway: (hashToUnit(id + 's') - 0.5) * 50,
     rot: (hashToUnit(id + 'r') - 0.5) * 24,
     startX: 30 + hashToUnit(id + 'x') * 40,
@@ -1198,48 +1198,98 @@ function writeThumbStore (store) {
   try { localStorage.setItem(THUMB_STORE_KEY, JSON.stringify(store)); } catch {}
 }
 
-function renderThumbFromText (text) {
+async function renderThumbFromText (text, frameRatio = 0.9) {
   const lottie = getLottie();
   if (!lottie) return null;
-  const holder = document.createElement('div');
-  holder.style.cssText =
-    `position:fixed;left:-9999px;top:0;width:${THUMB_SIZE}px;height:${THUMB_SIZE}px;pointer-events:none;`;
-  document.body.appendChild(holder);
-  let anim = null;
-  try {
-    anim = lottie.loadAnimation({
-      container: holder,
-      renderer: 'canvas',
-      loop: false,
-      autoplay: false,
-      animationData: JSON.parse(text),
-      rendererSettings: { clearCanvas: true, preserveAspectRatio: 'xMidYMid meet', progressiveLoad: false },
-    });
-    const total = anim.totalFrames || 1;
-    const frame = Math.max(0, Math.min(total - 1, Math.floor(total * THUMB_FRAME_RATIO)));
-    anim.goToAndStop(frame, true);
 
-    const src = holder.querySelector('canvas');
-    if (!src) return null;
+  return new Promise(resolve => {
+    const holder = document.createElement('div');
+    holder.style.cssText =
+      `position:fixed;left:-9999px;top:0;width:${THUMB_SIZE}px;height:${THUMB_SIZE}px;pointer-events:none;`;
+    document.body.appendChild(holder);
 
-    const out = document.createElement('canvas');
-    out.width = out.height = THUMB_SIZE;
-    const ctx = out.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    const cw = src.width || 1, ch = src.height || 1;
-    const scale = Math.min(THUMB_SIZE / cw, THUMB_SIZE / ch);
-    const dw = Math.max(1, Math.round(cw * scale));
-    const dh = Math.max(1, Math.round(ch * scale));
-    ctx.drawImage(src, 0, 0, cw, ch, (THUMB_SIZE - dw) / 2, (THUMB_SIZE - dh) / 2, dw, dh);
-    return out.toDataURL('image/png');
-  } catch (err) {
-    console.warn('[emoji] thumbnail render failed', err);
-    return null;
-  } finally {
-    try { anim?.destroy(); } catch {}
-    holder.remove();
-  }
+    let anim = null;
+    let resolved = false;
+    let failsafe = null;
+
+    const finish = (result) => {
+      if (resolved) return;
+      resolved = true;
+      if (failsafe) clearTimeout(failsafe);
+      try { anim?.destroy(); } catch {}
+      holder.remove();
+      resolve(result);
+    };
+
+    try {
+      anim = lottie.loadAnimation({
+        container: holder,
+        renderer: 'canvas',
+        loop: false,
+        autoplay: false,
+        animationData: JSON.parse(text),
+        rendererSettings: {
+          clearCanvas: true,
+          preserveAspectRatio: 'xMidYMid meet',
+          progressiveLoad: false,
+        },
+      });
+
+      // Safety net so a broken asset never blocks the thumbnail queue.
+      failsafe = setTimeout(() => finish(null), 3000);
+
+      const capture = () => {
+        // Two RAFs: first lets lottie's internal tick land, second lets the
+        // canvas renderer paint the seeked frame before we copy it.
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          try {
+            const src = holder.querySelector('canvas');
+            if (!src) { finish(null); return; }
+            const out = document.createElement('canvas');
+            out.width = out.height = THUMB_SIZE;
+            const ctx = out.getContext('2d');
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            const cw = src.width || 1, ch = src.height || 1;
+            const scale = Math.min(THUMB_SIZE / cw, THUMB_SIZE / ch);
+            const dw = Math.max(1, Math.round(cw * scale));
+            const dh = Math.max(1, Math.round(ch * scale));
+            ctx.drawImage(src, 0, 0, cw, ch,
+              (THUMB_SIZE - dw) / 2, (THUMB_SIZE - dh) / 2, dw, dh);
+            finish(out.toDataURL('image/png'));
+          } catch (err) {
+            console.warn('[emoji] thumb capture failed', err);
+            finish(null);
+          }
+        }));
+      };
+
+      const seek = () => {
+        try {
+          const total = anim.totalFrames || 1;
+          const ratio = Math.max(0, Math.min(1, frameRatio));
+          const frame = Math.max(0, Math.min(total - 1, Math.floor(total * ratio)));
+          anim.goToAndStop(frame, true);
+          capture();
+        } catch (err) {
+          console.warn('[emoji] thumb seek failed', err);
+          finish(null);
+        }
+      };
+
+      // lottie-web parses JSON + builds the renderer asynchronously for any
+      // non-trivial animation, so synchronous totalFrames is unreliable.
+      // Wait for DOMLoaded (or fall through immediately if already loaded).
+      if (anim.isLoaded) {
+        seek();
+      } else {
+        anim.addEventListener('DOMLoaded', seek, { once: true });
+      }
+    } catch (err) {
+      console.warn('[emoji] thumb load failed', err);
+      finish(null);
+    }
+  });
 }
 
 async function getThumb (emoji) {
@@ -1253,9 +1303,14 @@ async function getThumb (emoji) {
 
   thumbQueue = thumbQueue.then(async () => {
     if (thumbCache.has(emoji)) return;
+    const entry = await getEmojiEntry(emoji);
     const { text, webp } = await loadEmojiAsset(emoji);
+
     if (text) {
-      const dataUrl = renderThumbFromText(text);
+      const ratio = typeof entry?.thumbFrameRatio === 'number'
+        ? entry.thumbFrameRatio
+        : 0.9;
+      const dataUrl = await renderThumbFromText(text, ratio);
       if (dataUrl) {
         thumbCache.set(emoji, dataUrl);
         const s = readThumbStore();
@@ -1264,9 +1319,7 @@ async function getThumb (emoji) {
         return;
       }
     }
-    // No Lottie (🫀) or thumbnail render failed: Telegram's WebP is still
-    // Telegram art, not a system glyph. It's a short same-origin path, so
-    // no data-URL conversion is needed.
+    // No Lottie (🫀) or capture failed: Telegram WebP or system glyph.
     thumbCache.set(emoji, webp || null);
   }).catch(() => { thumbCache.set(emoji, null); });
 
@@ -1434,46 +1487,6 @@ function hydrateReactionThumbs () {
   });
 }
 
-// --- recent reactions (per-device, unchanged storage) ----------------------
-
-function getRecentReactions () {
-  try {
-    const raw = localStorage.getItem('sw.recentReactions');
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter(e => REACTIONS.includes(e)).slice(0, 4) : [];
-  } catch { return []; }
-}
-
-function addRecentReaction (emoji) {
-  const list = getRecentReactions().filter(e => e !== emoji);
-  list.unshift(emoji);
-  if (list.length > 4) list.length = 4;
-  try { localStorage.setItem('sw.recentReactions', JSON.stringify(list)); } catch {}
-  renderRecentReactions(list);
-}
-
-function renderRecentReactions (list) {
-  const container = $('reactionRecent');
-  if (!list.length) { container.hidden = true; container.innerHTML = ''; return; }
-  container.hidden = false;
-  container.innerHTML = '';
-  for (const emoji of list) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'reaction-recent-cell';
-    btn.setAttribute('aria-label', `Send ${emoji}`);
-    const inner = document.createElement('span');
-    inner.className = 'reaction-cell-inner';
-    inner.textContent = emoji;
-    inner.dataset.kind = 'glyph';
-    btn.appendChild(inner);
-    btn.addEventListener('click', () => { userReact(emoji); closeReactionPanel(); });
-    container.appendChild(btn);
-    hydrateHost(inner, emoji);
-  }
-}
-
 // --- send / receive ---------------------------------------------------------
 
 function userReact (emoji) {
@@ -1486,7 +1499,6 @@ function userReact (emoji) {
   state.seen.add(id);
   renderReaction({ emoji, id });                 // optimistic local render
   if (state.transport) send({ type: 'reaction', emoji, sentAtUtc: now(), id });
-  addRecentReaction(emoji);
 }
 
 function onRemoteReaction (msg) {
@@ -1629,8 +1641,6 @@ function outsideReactionPanelClick (e) {
 function openReactionPanel (opts = {}) {
   const panel = $('reactionPanel');
   if (!panel.hidden) return;
-
-  renderRecentReactions(getRecentReactions());
   positionReactionPanel();
   panel.hidden = false;
   state.reactionPanelOpen = true;
@@ -1708,7 +1718,6 @@ function initReactions () {
     console.warn('[emoji] vendor/lottie.min.js missing — reactions use system emoji.');
   }
   buildReactionGrid();
-  renderRecentReactions(getRecentReactions());
   setupReactionPanelKeyboard();
   loadEmojiMap();          // map only; no emoji JSON is fetched until the picker opens
 }
