@@ -1,28 +1,21 @@
 // ============================================================================
 // SyncWatch — synchronized local MP4 playback
 // ============================================================================
-// Sync model is unchanged from prior versions:
+// Sync model (unchanged):
 //   1. NTP-style clock offset
-//   2. PLAY is scheduled at a future timestamp
+//   2. PLAY scheduled at future timestamp
 //   3. PAUSE carries exact position
 //   4. SEEK is a scheduled seek (+play if playing)
 //   5. No continuous drift correction
 //   6. request-state / state recovery
 // ============================================================================
 
-const APP_ID = 'syncwatch-v1-9f3c2a7e';
 const MQTT_ESM_URL = 'https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.esm.js';
 
-// Ordered MQTT brokers. First reachable is used. Persisted broker is tried first.
 const MQTT_BROKERS = [
   'wss://broker.hivemq.com:8001',
   'wss://broker.emqx.io:8084/mqtt',
   'wss://test.mosquitto.org:8081/mqtt',
-];
-
-const DEFAULT_ICE = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
 ];
 
 const LEAD_PLAY_MS = 3000;
@@ -54,8 +47,9 @@ const DEBUG = new URLSearchParams(location.search).has('debug');
 const state = {
   myId: randomId(),
   session: 0,
+  fileSession: 0,           // increments on new file load; used to cancel stale subtitle extraction
 
-  transport: null,            // { kind, label, send, disconnect }
+  transport: null,
   peerId: null,
   peerCount: 0,
   peerHasFile: false,
@@ -86,6 +80,7 @@ const state = {
   subtitleCues: [],
   subtitleOffset: 0,
   subtitleVisible: true,
+  // 'none' | 'srt' | 'embedded' (custom overlay) | 'embedded-native' (browser fallback)
   subtitleSource: 'none',
   embeddedTracks: [],
   activeEmbeddedTrack: -1,
@@ -97,20 +92,15 @@ const state = {
 
   helloTimer: null,
   peerTimer: null,
-  reconnectAttempts: 0,
   connectInFlight: false,
 
-  // Manual SDP state
-  manualPc: null,
-  manualDc: null,
-  manualRole: null,   // 'offerer' | 'answerer' | null
-  manualClosing: false,
-
-  // Reactions
   lastReactionTime: 0,
-  reactionPanelOpen: false,
   reactionNodes: [],
   overflowOpen: false,
+
+  // Tap-to-reveal state (mobile only)
+  lastPointerType: 'mouse',
+  chromeWasHiddenOnTouchDown: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -170,10 +160,7 @@ function setConnectionState (s, transportLabel) {
   $('connectionLabel').textContent = label;
   $('connectionPill').dataset.state = s;
   const cs = $('connectionStatus');
-  if (cs) {
-    cs.textContent = label;
-    cs.dataset.kind = s;
-  }
+  if (cs) { cs.textContent = label; cs.dataset.kind = s; }
   if (DEBUG) $('dbgState').textContent = s;
 }
 
@@ -197,7 +184,6 @@ function waitForPong (id, timeoutMs) {
     pongWaiters.set(id, { resolve, timer });
   });
 }
-
 function resolvePong (msg) {
   const w = pongWaiters.get(msg.id);
   if (!w) return;
@@ -303,9 +289,7 @@ function handleHello (msg) {
   if (isNew) {
     markConnected();
     send({ type: 'hello-ack', id: state.myId });
-    if (msg.hasSubtitles && !state.srtText && state.subtitleSource !== 'embedded') {
-      send({ type: 'subtitle-request' });
-    }
+    if (msg.hasSubtitles && !state.srtText) send({ type: 'subtitle-request' });
   }
   setConnectionState('connected');
   maybeRequestState();
@@ -357,8 +341,10 @@ function onRemoteSubtitle (msg) {
   state.subtitleCues = parseSrt(msg.text);
   state.subtitleSource = 'srt';
   state.subtitleVisible = true;
+  state.activeEmbeddedTrack = -1;
   applySubtitleState();
   updateSubtitleStatus();
+  renderSubtitleAt(video.currentTime);
   toast('Subtitles synced from peer');
 }
 
@@ -605,22 +591,13 @@ function sendHeartbeat () {
 }
 
 // ============================================================================
-// CONNECTION LAYER — rewritten clean, two transports only
+// CONNECTION LAYER — MQTT direct only (manual SDP removed)
 // ============================================================================
-
-// Generic transport shape:
-//   { kind, label, send(msg), disconnect() }
-// Message handling is wired inside each transport and calls handleMessage().
-
-// ---------------------------------------------------------------------------
-// MQTT direct (primary) — pure MQTT-over-WebSocket, no WebRTC
-// ---------------------------------------------------------------------------
 
 function getBrokerList () {
   const custom = ($('customRelays').value || '')
     .split('\n').map(s => s.trim()).filter(s => /^wss:\/\//i.test(s));
   if (custom.length) return custom;
-
   const persisted = localStorage.getItem('sw.mqttBroker');
   if (persisted && /^wss:\/\//i.test(persisted)) {
     return [persisted, ...MQTT_BROKERS.filter(b => b !== persisted)];
@@ -640,7 +617,6 @@ function connectOneBroker (connect, url) {
         protocolVersion: 4,
       });
     } catch (err) { reject(err); return; }
-
     let settled = false;
     const finish = (ok, val) => {
       if (settled) return;
@@ -650,9 +626,8 @@ function connectOneBroker (connect, url) {
     };
     const timer = setTimeout(() => {
       try { client.end(true); } catch {}
-      finish(false, new Error(`timeout`));
+      finish(false, new Error('timeout'));
     }, 5000);
-
     client.once('connect', () => finish(true, client));
     client.once('error', err => {
       try { client.end(true); } catch {}
@@ -686,7 +661,6 @@ async function connectMqttDirect (roomId) {
         disconnect: async () => { try { client.end(true); } catch {} },
       };
 
-      // Wire messages before setting transport so anything that arrives is handled.
       client.on('message', (t, payload) => {
         if (t !== topic) return;
         try { handleMessage(JSON.parse(payload.toString())); } catch (e) { console.warn('[mqtt] bad msg', e); }
@@ -696,7 +670,6 @@ async function connectMqttDirect (roomId) {
       state.lastConnectedTransport = label;
       localStorage.setItem('sw.mqttBroker', url);
 
-      // Reconnect / liveness handling
       client.on('connect', () => {
         if (state.transport !== transport) return;
         sendHello();
@@ -709,7 +682,6 @@ async function connectMqttDirect (roomId) {
       });
       client.on('close', () => {
         if (state.transport !== transport) return;
-        // Give mqtt.js time to auto-reconnect; only mark peer gone if no reconnect.
         setTimeout(() => {
           if (state.transport !== transport) return;
           if (!client.connected) {
@@ -750,137 +722,6 @@ function sendHello () {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Manual SDP (secondary) — serverless WebRTC via copy/paste
-// ---------------------------------------------------------------------------
-
-function getIceServers () {
-  const raw = ($('iceServers')?.value || '').trim();
-  if (!raw) return DEFAULT_ICE;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || !parsed.length) return DEFAULT_ICE;
-    return parsed;
-  } catch { toast('ICE JSON invalid — using defaults'); return DEFAULT_ICE; }
-}
-
-function waitForIce (pc) {
-  return new Promise(resolve => {
-    if (pc.iceGatheringState === 'complete') return resolve();
-    const done = () => {
-      if (pc.iceGatheringState === 'complete') {
-        pc.removeEventListener('icegatheringstatechange', done);
-        resolve();
-      }
-    };
-    pc.addEventListener('icegatheringstatechange', done);
-    setTimeout(resolve, 5000);
-  });
-}
-
-function setupManualDataChannel (dc) {
-  state.manualDc = dc;
-  dc.onopen = () => {
-    const label = 'WebRTC · Manual';
-    const transport = {
-      kind: 'manual-sdp',
-      label,
-      send: msg => { try { dc.send(JSON.stringify(msg)); } catch {} },
-      disconnect: async () => { try { dc.close(); } catch {} },
-    };
-    state.transport = transport;
-    state.lastConnectedTransport = label;
-    markConnected();
-    setConnectionState('connected', label);
-    sendHello();
-    if (state.peerCount > 0) { state.stateRequested = true; send({ type: 'request-state' }); }
-  };
-  dc.onmessage = e => {
-    try { handleMessage(JSON.parse(e.data)); } catch (err) { console.warn('[manual] bad msg', err); }
-  };
-  dc.onclose = () => {
-    if (state.manualClosing) return;
-    state.transport = null;
-    resetPeerState();
-    setConnectionState('offline');
-  };
-}
-
-function wireManualPc (pc) {
-  pc.onconnectionstatechange = () => {
-    const s = pc.connectionState;
-    if (s === 'connected') { /* DC open will handle UI */ }
-    else if (s === 'failed') setConnectionState('error', 'WebRTC · Manual');
-    else if (s === 'disconnected') setConnectionState('reconnecting', 'WebRTC · Manual');
-  };
-}
-
-async function manualCreateOffer () {
-  closeManual();
-  const pc = new RTCPeerConnection({ iceServers: getIceServers() });
-  state.manualPc = pc;
-  state.manualRole = 'offerer';
-  wireManualPc(pc);
-  const dc = pc.createDataChannel('sync', { ordered: true });
-  setupManualDataChannel(dc);
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  await waitForIce(pc);
-  $('manualLocalSdp').value = pc.localDescription.sdp;
-  toast('Offer ready — copy and send to your peer');
-}
-
-async function manualAcceptRemote () {
-  const remote = $('manualRemoteSdp').value.trim();
-  if (!remote) { toast('Paste the remote SDP first'); return; }
-
-  // No PC yet → we're the answerer (remote is an offer)
-  if (!state.manualPc) {
-    const pc = new RTCPeerConnection({ iceServers: getIceServers() });
-    state.manualPc = pc;
-    state.manualRole = 'answerer';
-    wireManualPc(pc);
-    pc.ondatachannel = e => setupManualDataChannel(e.channel);
-    try {
-      await pc.setRemoteDescription({ type: 'offer', sdp: remote });
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await waitForIce(pc);
-      $('manualLocalSdp').value = pc.localDescription.sdp;
-      toast('Answer ready — copy and send back to your peer');
-    } catch (err) {
-      console.error(err);
-      toast(`SDP error: ${err.message}`);
-      closeManual();
-    }
-    return;
-  }
-
-  // PC exists as offerer → remote is an answer
-  try {
-    await state.manualPc.setRemoteDescription({ type: 'answer', sdp: remote });
-    setConnectionState('connecting', 'WebRTC · Manual');
-  } catch (err) {
-    console.error(err);
-    toast(`SDP error: ${err.message}`);
-  }
-}
-
-function closeManual () {
-  state.manualClosing = true;
-  if (state.manualDc) { try { state.manualDc.close(); } catch {} state.manualDc = null; }
-  if (state.manualPc) { try { state.manualPc.close(); } catch {} state.manualPc = null; }
-  state.manualRole = null;
-  state.manualClosing = false;
-  if (state.transport?.kind === 'manual-sdp') {
-    state.transport = null;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Connect / disconnect
-// ---------------------------------------------------------------------------
-
 function resetPeerState () {
   state.session++;
   clearPendingStart();
@@ -912,7 +753,6 @@ async function disconnect () {
     state.transport = null;
     try { await t.disconnect(); } catch {}
   }
-  closeManual();
   resetPeerState();
   setConnectionState('offline');
   updatePlayUI();
@@ -925,19 +765,13 @@ async function connect () {
     await disconnect();
     const roomId = ($('roomInput').value || '').trim();
     if (!roomId) { toast('Enter a room code'); return; }
-    const choice = $('transportSelect').value;
-    if (choice === 'manual-sdp') {
-      toast('Use the manual SDP panel below');
-      return;
-    }
-    localStorage.setItem('sw.transport', choice);
     localStorage.setItem('sw.room', roomId);
     try {
       await connectMqttDirect(roomId);
     } catch (err) {
       console.error(err);
       setConnectionState('error');
-      toast('Could not reach any MQTT broker. Try a custom broker or manual SDP.');
+      toast('Could not reach any MQTT broker. Try a custom broker URL.');
     }
   } finally {
     state.connectInFlight = false;
@@ -945,8 +779,27 @@ async function connect () {
 }
 
 // ============================================================================
-// SUBTITLES
+// SUBTITLES — external SRT + embedded tracks (both rendered via overlay)
 // ============================================================================
+
+// Cue text may contain HTML-ish tags. Keep i/b/u (safe), strip everything else,
+// escape the rest, preserve newlines.
+function sanitizeCueHtml (text) {
+  // Remove any tag that isn't i, b, or u
+  const stripped = text.replace(/<\/?([a-z][a-z0-9]*)\b[^>]*>/gi, (m, tag) => {
+    return /^(i|b|u)$/i.test(tag) ? m : '';
+  });
+  // Escape everything
+  const escaped = stripped
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  // Restore i/b/u tags (escaped form)
+  return escaped
+    .replace(/&lt;(\/?)(i|b|u)([\s\S]*?)&gt;/gi, '<$1$2$3>')
+    .replace(/\n/g, '<br>');
+}
 
 function parseSrt (raw) {
   if (!raw || typeof raw !== 'string') return [];
@@ -974,11 +827,6 @@ function parseSrt (raw) {
   return cues;
 }
 
-function sanitizeCueHtml (text) {
-  const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  return escaped.replace(/&lt;(\/?)(i|b|u)&gt;/gi, '<$1$2>').replace(/\n/g, '<br>');
-}
-
 const subtitleOverlay = $('subtitleOverlay');
 
 function findActiveCue (cues, time) {
@@ -987,11 +835,7 @@ function findActiveCue (cues, time) {
 }
 
 function renderSubtitleAt (currentTime) {
-  if (!state.subtitleVisible || state.subtitleSource === 'none') {
-    if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
-    return;
-  }
-  if (state.subtitleSource === 'embedded') {
+  if (!state.subtitleVisible || state.subtitleSource === 'none' || state.subtitleSource === 'embedded-native') {
     if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
     return;
   }
@@ -1006,13 +850,17 @@ function renderSubtitleAt (currentTime) {
 }
 
 function applySubtitleState () {
-  if (state.subtitleSource === 'embedded' && state.activeEmbeddedTrack >= 0) {
-    const tracks = video.textTracks;
+  const tracks = video.textTracks;
+  // Native rendering is only used in the 'embedded-native' fallback.
+  if (state.subtitleSource === 'embedded-native' && state.activeEmbeddedTrack >= 0 && state.activeEmbeddedTrack < tracks.length) {
     for (let i = 0; i < tracks.length; i++) {
       tracks[i].mode = (i === state.activeEmbeddedTrack && state.subtitleVisible) ? 'showing' : 'disabled';
     }
   } else {
-    for (let i = 0; i < video.textTracks.length; i++) video.textTracks[i].mode = 'disabled';
+    // Ensure nothing renders natively — we own the overlay.
+    for (let i = 0; i < tracks.length; i++) {
+      if (tracks[i].mode === 'showing') tracks[i].mode = 'hidden';
+    }
   }
   if (!state.subtitleVisible) subtitleOverlay.innerHTML = '';
 }
@@ -1021,42 +869,113 @@ function updateSubtitleStatus () {
   const el = $('subStatus');
   if (!el) return;
   if (state.subtitleSource === 'none') el.textContent = 'No subtitles loaded.';
-  else if (state.subtitleSource === 'srt') el.textContent = `SRT loaded — ${state.subtitleCues.length} cues${state.subtitleVisible ? '' : ' (hidden)'}`;
-  else if (state.subtitleSource === 'embedded') {
+  else if (state.subtitleSource === 'srt') el.textContent = `External SRT — ${state.subtitleCues.length} cues${state.subtitleVisible ? '' : ' (hidden)'}`;
+  else if (state.subtitleSource === 'embedded' || state.subtitleSource === 'embedded-native') {
     const name = state.embeddedTracks[state.activeEmbeddedTrack]?.label || 'Embedded';
-    el.textContent = `Embedded: ${name}${state.subtitleVisible ? '' : ' (hidden)'}`;
+    const count = state.subtitleSource === 'embedded' ? ` — ${state.subtitleCues.length} cues` : '';
+    el.textContent = `Embedded: ${name}${count}${state.subtitleVisible ? '' : ' (hidden)'}`;
   }
   $('ccBtn').classList.toggle('active', state.subtitleVisible && state.subtitleSource !== 'none');
 }
 
-function scanEmbeddedTracks () {
+function waitForCues (track, timeoutMs) {
+  return new Promise(resolve => {
+    const check = () => (track.cues && track.cues.length) ? track.cues : null;
+    let result = check();
+    if (result) { resolve(result); return; }
+
+    const timer = setTimeout(() => {
+      clearInterval(poll);
+      resolve(track.cues || []);
+    }, timeoutMs);
+
+    const poll = setInterval(() => {
+      result = check();
+      if (result) { clearTimeout(timer); clearInterval(poll); resolve(result); }
+    }, 100);
+  });
+}
+
+async function activateEmbeddedTrack (index) {
+  const tracks = video.textTracks;
+  if (!tracks || index < 0 || index >= tracks.length) return;
+  const fs = state.fileSession;
+
+  for (let i = 0; i < tracks.length; i++) {
+    tracks[i].mode = (i === index) ? 'hidden' : 'disabled';
+  }
+
+  const track = tracks[index];
+  const cues = await waitForCues(track, 4000);
+  if (fs !== state.fileSession) return; // stale — a new file was loaded
+
+  if (!cues || !cues.length) {
+    // Native fallback
+    track.mode = 'showing';
+    state.subtitleSource = 'embedded-native';
+    state.activeEmbeddedTrack = index;
+    state.subtitleVisible = true;
+    state.subtitleCues = [];
+    state.srtText = null;
+    updateSubtitleStatus();
+    return;
+  }
+
+  const parsed = [];
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    parsed.push({ start: c.startTime, end: c.endTime, text: c.text || '' });
+  }
+  parsed.sort((a, b) => a.start - b.start);
+
+  state.subtitleCues = parsed;
+  state.subtitleSource = 'embedded';
+  state.activeEmbeddedTrack = index;
+  state.subtitleVisible = true;
+  state.srtText = null;
+  applySubtitleState();
+  updateSubtitleStatus();
+  renderSubtitleAt(video.currentTime);
+}
+
+function extractEmbeddedSubtitles () {
   const tracks = video.textTracks;
   const list = [];
-  for (let i = 0; i < tracks.length; i++) {
-    const t = tracks[i];
-    list.push({ index: i, label: t.label || `Track ${i + 1}`, language: t.language || '' });
+  if (tracks) {
+    for (let i = 0; i < tracks.length; i++) {
+      const t = tracks[i];
+      list.push({
+        index: i,
+        label: t.label || `Track ${i + 1}`,
+        language: t.language || '',
+        kind: t.kind || 'subtitles',
+      });
+    }
   }
   state.embeddedTracks = list;
+
+  // Update the dialog's embedded-track list
   const section = $('embeddedTracksSection');
   const container = $('embeddedTracksList');
-  if (!list.length) { section.hidden = true; return; }
-  section.hidden = false;
-  container.innerHTML = '';
-  list.forEach(t => {
-    const btn = document.createElement('button');
-    btn.textContent = `${t.label}${t.language ? ` (${t.language})` : ''}`;
-    btn.addEventListener('click', () => {
-      state.subtitleSource = 'embedded';
-      state.activeEmbeddedTrack = t.index;
-      state.subtitleVisible = true;
-      state.srtText = null;
-      state.subtitleCues = [];
-      applySubtitleState();
-      updateSubtitleStatus();
-      toast(`Using embedded track: ${t.label}`);
+  if (list.length) {
+    section.hidden = false;
+    container.innerHTML = '';
+    list.forEach(t => {
+      const btn = document.createElement('button');
+      btn.textContent = `${t.label}${t.language ? ` (${t.language})` : ''}`;
+      btn.addEventListener('click', () => { activateEmbeddedTrack(t.index); });
+      container.appendChild(btn);
     });
-    container.appendChild(btn);
-  });
+  } else {
+    section.hidden = true;
+  }
+
+  // Auto-activate first track unless an external SRT is loaded (external takes precedence)
+  if (!list.length) return;
+  if (state.subtitleSource === 'srt' && state.srtText) return;
+
+  const first = list.find(t => t.kind === 'subtitles' || t.kind === 'captions') || list[0];
+  if (first) activateEmbeddedTrack(first.index);
 }
 
 function setSubtitleOffset (val) {
@@ -1071,7 +990,7 @@ function updateOffsetUI () {
 }
 
 // ============================================================================
-// REACTIONS — fixed picker, same behavior otherwise
+// REACTIONS (unchanged — recent row removed)
 // ============================================================================
 
 function hashToUnit (str) {
@@ -1135,7 +1054,6 @@ function userReact (emoji) {
   state.seen.add(id);
   renderReaction({ emoji, id });
   if (state.transport) send({ type: 'reaction', emoji, sentAtUtc: now(), id });
-  addRecentReaction(emoji);
 }
 
 function onRemoteReaction (msg) {
@@ -1144,39 +1062,6 @@ function onRemoteReaction (msg) {
   if (state.seen.has(msg.id)) return;
   state.seen.add(msg.id);
   renderReaction({ emoji: msg.emoji, id: msg.id });
-}
-
-function getRecentReactions () {
-  try {
-    const raw = localStorage.getItem('sw.recentReactions');
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter(e => REACTIONS.includes(e)).slice(0, 4) : [];
-  } catch { return []; }
-}
-
-function addRecentReaction (emoji) {
-  const list = getRecentReactions().filter(e => e !== emoji);
-  list.unshift(emoji);
-  if (list.length > 4) list.length = 4;
-  try { localStorage.setItem('sw.recentReactions', JSON.stringify(list)); } catch {}
-  renderRecentReactions(list);
-}
-
-function renderRecentReactions (list) {
-  const container = $('reactionRecent');
-  if (!list.length) { container.hidden = true; container.innerHTML = ''; return; }
-  container.hidden = false;
-  container.innerHTML = '';
-  for (const emoji of list) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'reaction-recent-cell';
-    btn.textContent = emoji;
-    btn.setAttribute('aria-label', `Send ${emoji}`);
-    btn.addEventListener('click', () => { userReact(emoji); closeReactionPanel(); });
-    container.appendChild(btn);
-  }
 }
 
 function buildReactionGrid () {
@@ -1194,20 +1079,14 @@ function buildReactionGrid () {
   });
 }
 
-// Position the panel above the button. On narrow screens, full width with margins.
 function positionReactionPanel () {
   const panel = $('reactionPanel');
   const btn = $('reactionBtn');
   if (!panel || !btn) return;
-
   const btnRect = btn.getBoundingClientRect();
   const appRect = $('app').getBoundingClientRect();
-
-  // Bottom edge: distance from viewport bottom to top of button + 8px gap
   const bottom = Math.max(8, appRect.bottom - btnRect.top + 8);
   panel.style.setProperty('--panel-bottom', `${bottom}px`);
-
-  // Right edge: only meaningful on desktop. On mobile CSS uses left/right: 8px.
   const right = Math.max(8, appRect.right - btnRect.right);
   panel.style.setProperty('--panel-right', `${right}px`);
 }
@@ -1219,20 +1098,13 @@ function outsideReactionPanelClick (e) {
   closeReactionPanel();
 }
 
-// The fix: no automatic focus, no focusout auto-close.
-// Opened with `focusFirst: true` only from the R keyboard shortcut.
 function openReactionPanel (opts = {}) {
   const panel = $('reactionPanel');
   if (!panel.hidden) return;
-
-  renderRecentReactions(getRecentReactions());
   positionReactionPanel();
   panel.hidden = false;
-  state.reactionPanelOpen = true;
   $('reactionBtn').setAttribute('aria-expanded', 'true');
-
   document.addEventListener('pointerdown', outsideReactionPanelClick, true);
-
   if (opts.focusFirst) {
     const first = panel.querySelector('.reaction-cell');
     if (first) first.focus();
@@ -1243,7 +1115,6 @@ function closeReactionPanel () {
   const panel = $('reactionPanel');
   if (!panel || panel.hidden) return;
   panel.hidden = true;
-  state.reactionPanelOpen = false;
   $('reactionBtn').setAttribute('aria-expanded', 'false');
   document.removeEventListener('pointerdown', outsideReactionPanelClick, true);
 }
@@ -1293,7 +1164,7 @@ function setupReactionPanelKeyboard () {
 }
 
 // ---------------------------------------------------------------------------
-// Overflow menu (mobile only, but harmless on desktop)
+// Overflow menu (mobile only — skip buttons)
 // ---------------------------------------------------------------------------
 
 function positionOverflowMenu () {
@@ -1406,11 +1277,10 @@ function setRateUI (rate) {
   sel.value = String(rate);
 }
 
+// Volume slider only — mute button was removed, but M key still works via toggleMute.
 function updateVolumeUI () {
-  $('volumeSlider').value = String(state.volume);
-  const isMuted = state.muted || state.volume === 0;
-  $('muteBtn').querySelector('.icon-vol').hidden = isMuted;
-  $('muteBtn').querySelector('.icon-mute').hidden = !isMuted;
+  const slider = $('volumeSlider');
+  if (slider) slider.value = String(state.volume);
 }
 
 function toggleFullscreen () {
@@ -1445,7 +1315,6 @@ function adjustVolume (delta) {
 function toggleMute () {
   state.muted = !state.muted;
   video.muted = state.muted;
-  updateVolumeUI();
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,11 +1340,24 @@ function bindAutoHide () {
   const controls = $('controls');
   controls.addEventListener('pointerenter', () => { pointerInside = true; showChrome(); });
   controls.addEventListener('pointerleave', () => { pointerInside = false; showChrome(); });
+
+  // Capture phase flag: run BEFORE showChrome removes chrome-hidden.
+  document.addEventListener('pointerdown', (e) => {
+    state.lastPointerType = e.pointerType || 'mouse';
+    if (e.pointerType === 'touch') {
+      state.chromeWasHiddenOnTouchDown = document.body.classList.contains('chrome-hidden');
+    }
+  }, true);
+
   document.addEventListener('pointermove', showChrome, { passive: true });
   document.addEventListener('pointerdown', showChrome, { passive: true });
   document.addEventListener('keydown', showChrome);
+
   video.addEventListener('play', showChrome);
-  video.addEventListener('pause', () => { clearTimeout(chromeTimer); document.body.classList.remove('chrome-hidden'); });
+  video.addEventListener('pause', () => {
+    clearTimeout(chromeTimer);
+    document.body.classList.remove('chrome-hidden');
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1515,7 +1397,6 @@ function bindKeyboard () {
       if (e.key === 'Escape') anyDialogOpen.close();
       return;
     }
-    // Don't steal keys from the reaction panel's own handler.
     if (!$('reactionPanel').hidden && $('reactionPanel').contains(e.target)) return;
 
     switch (e.key) {
@@ -1574,7 +1455,17 @@ function bindVideoEvents () {
     }
   });
   video.addEventListener('error', () => { toast('Video error — this MP4 may use an unsupported codec'); });
-  video.addEventListener('click', togglePlay);
+
+  // Tap-to-reveal on touch: first tap when chrome is hidden just reveals; second tap toggles.
+  // On desktop (mouse), togglePlay always runs — unchanged.
+  video.addEventListener('click', () => {
+    if (state.lastPointerType === 'touch' && state.chromeWasHiddenOnTouchDown) {
+      state.chromeWasHiddenOnTouchDown = false;
+      showChrome(); // restart auto-hide timer
+      return;
+    }
+    togglePlay();
+  });
 }
 
 function onLoadedMetadata () {
@@ -1582,8 +1473,11 @@ function onLoadedMetadata () {
   setFileInfo(state.fileName, video.duration);
   updatePlayUI();
   applyPendingRemote();
-  scanEmbeddedTracks();
   updateSubtitleStatus();
+
+  // Extract and auto-activate embedded subtitles.
+  extractEmbeddedSubtitles();
+
   if (state.transport) {
     sendHello();
     if (state.peerCount > 0 && state.offsetReady) {
@@ -1615,6 +1509,7 @@ function showGesturePrompt () {
 function loadVideoFile (file) {
   if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
   state.videoUrl = URL.createObjectURL(file);
+  state.fileSession++;
   state.fileLoaded = false;
   state.fileName = file.name;
   state.pendingRemote = null;
@@ -1650,7 +1545,7 @@ function bindControls () {
   $('centerPlay').addEventListener('click', togglePlay);
   $('skipBackBtn').addEventListener('click', () => skipRelative(-10));
   $('skipForwardBtn').addEventListener('click', () => skipRelative(10));
-  $('muteBtn').addEventListener('click', toggleMute);
+
   $('volumeSlider').addEventListener('input', e => {
     state.volume = Number(e.target.value);
     state.muted = false;
@@ -1659,9 +1554,9 @@ function bindControls () {
     try { localStorage.setItem('sw.volume', String(state.volume)); } catch {}
     updateVolumeUI();
   });
+
   $('rateSelect').addEventListener('change', e => userRate(Number(e.target.value)));
   $('ccBtn').addEventListener('click', openSubtitleDialog);
-  $('shortcutsBtn').addEventListener('click', () => openDialog('shortcutsDialog'));
   $('fsBtn').addEventListener('click', toggleFullscreen);
   $('reactionBtn').addEventListener('click', () => toggleReactionPanel());
   $('overflowBtn').addEventListener('click', () => {
@@ -1675,15 +1570,12 @@ function bindControls () {
     closeOverflowMenu();
     if (action === 'skipBack') skipRelative(-10);
     else if (action === 'skipForward') skipRelative(10);
-    else if (action === 'mute') toggleMute();
-    else if (action === 'shortcuts') openDialog('shortcutsDialog');
   });
 
   document.addEventListener('fullscreenchange', () => {
     const isFs = !!document.fullscreenElement;
     $('fsBtn').querySelector('.icon-fs').hidden = isFs;
     $('fsBtn').querySelector('.icon-fs-exit').hidden = !isFs;
-    // Reposition popovers on fullscreen change
     if (!$('reactionPanel').hidden) positionReactionPanel();
     if (!$('overflowMenu').hidden) positionOverflowMenu();
   });
@@ -1736,14 +1628,6 @@ function bindControls () {
   $('connectBtn').addEventListener('click', connect);
   $('disconnectBtn').addEventListener('click', disconnect);
   $('genRoomBtn').addEventListener('click', genRoom);
-  $('transportSelect').addEventListener('change', () => {
-    const choice = $('transportSelect').value;
-    $('manualPanel').hidden = choice !== 'manual-sdp';
-    $('mqttSection').hidden = choice === 'manual-sdp';
-    $('connectRow').hidden = choice === 'manual-sdp';
-  });
-  $('manualOfferBtn').addEventListener('click', manualCreateOffer);
-  $('manualAcceptBtn').addEventListener('click', manualAcceptRemote);
 
   // Seek bar
   const bar = $('seekBar');
@@ -1842,6 +1726,7 @@ function bindDragAndDrop () {
         state.subtitleSource = 'srt';
         state.subtitleVisible = true;
         state.subtitleOffset = 0;
+        state.activeEmbeddedTrack = -1;
         applySubtitleState();
         updateSubtitleStatus();
         renderSubtitleAt(video.currentTime);
@@ -1860,19 +1745,10 @@ function bindDragAndDrop () {
 // ---------------------------------------------------------------------------
 
 function init () {
-  // Persisted prefs
   const savedVolume = localStorage.getItem('sw.volume');
   if (savedVolume !== null) {
     state.volume = Math.max(0, Math.min(1, Number(savedVolume)));
     video.volume = state.volume;
-  }
-  const savedTransport = localStorage.getItem('sw.transport');
-  if (savedTransport) {
-    const sel = $('transportSelect');
-    if ([...sel.options].some(o => o.value === savedTransport)) {
-      sel.value = savedTransport;
-      sel.dispatchEvent(new Event('change'));
-    }
   }
   const savedRoom = localStorage.getItem('sw.room');
   if (savedRoom) $('roomInput').value = savedRoom;
@@ -1891,7 +1767,6 @@ function init () {
   }
 
   if (!savedRoom) genRoom();
-  $('iceServers').value = JSON.stringify(DEFAULT_ICE, null, 2);
 
   bindVideoEvents();
   bindControls();
@@ -1900,7 +1775,6 @@ function init () {
   bindAutoHide();
   bindDragAndDrop();
   buildReactionGrid();
-  renderRecentReactions(getRecentReactions());
   setupReactionPanelKeyboard();
 
   updatePlayUI();
@@ -1921,7 +1795,6 @@ function init () {
     disconnect();
   });
 
-  // Reposition popovers on resize (viewport changes, orientation flips).
   window.addEventListener('resize', () => {
     if (!$('reactionPanel').hidden) positionReactionPanel();
     if (!$('overflowMenu').hidden) positionOverflowMenu();
