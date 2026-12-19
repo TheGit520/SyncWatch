@@ -1071,8 +1071,44 @@ function updateOffsetUI () {
 }
 
 // ============================================================================
-// REACTIONS — fixed picker, same behavior otherwise
+// REACTIONS — Telegram animated emoji (Lottie)
 // ============================================================================
+//
+// Assets are bundled under assets/emoji/ and served from our own origin.
+// lottie-web is vendored at vendor/lottie.min.js. Nothing is fetched from
+// Telegram or a CDN at runtime (Iran constraint).
+//
+// Fallback chain, per emoji, per render — never a blank cell:
+//   Lottie JSON  →  static thumbnail PNG  →  system emoji glyph
+//
+// Picker: static thumbnails in every cell; live Lottie only on intent
+// (hover 120 ms on desktop, press-and-hold 350 ms on touch). One preview
+// instance at a time. Tap = send (unchanged from the Android fix).
+//
+// Overlay: one Lottie per reaction inside the existing .reaction wrapper,
+// so the CSS pop/float/fade keyframes and deterministic per-id params are
+// unchanged — both screens look identical. Max 15 on screen, max 8 live
+// Lottie; oldest is destroyed early. animation.destroy() on completion.
+
+const EMOJI_MAP_URL = 'assets/emoji/emoji-map.json';
+const LOTTIE_BASE = 'assets/emoji/lottie/';
+const MAX_LOTTIE_REACTIONS = 8;
+const THUMB_SIZE = 128;              // px, square
+const THUMB_FRAME_RATIO = 0.45;      // settled pose, not the blank frame 0
+const THUMB_STORE_KEY = 'sw.emojiThumbs.v2';
+const PREVIEW_HOVER_MS = 120;
+const PREVIEW_HOLD_MS = 350;
+
+const assetCache = new Map();        // emoji -> { text: string|null }
+const thumbCache = new Map();        // emoji -> dataURL|null
+const thumbStarted = new Set();      // emoji attempts started this session
+let emojiMap = null;
+let emojiMapPromise = null;
+let previewInstance = null;          // { anim, container, cell }
+let suppressCellClick = false;
+let thumbQueue = Promise.resolve();
+
+// --- deterministic per-id animation params (unchanged) ---------------------
 
 function hashToUnit (str) {
   let h = 2166136261;
@@ -1097,54 +1133,308 @@ function syncReactionOverlayZ () {
   overlay.classList.toggle('elevated', emptyVisible);
 }
 
-function renderReaction ({ emoji, id }) {
-  const overlay = $('reactionOverlay');
-  syncReactionOverlayZ();
-  while (state.reactionNodes.length >= REACTION_MAX_CONCURRENT) {
-    const old = state.reactionNodes.shift();
-    old.el.remove();
+// --- asset loading (lazy, cached) ------------------------------------------
+
+function getLottie () { return window.lottie || null; }
+
+function loadEmojiMap () {
+  if (emojiMap) return Promise.resolve(emojiMap);
+  if (emojiMapPromise) return emojiMapPromise;
+  emojiMapPromise = fetch(EMOJI_MAP_URL)
+    .then(r => r.ok ? r.json() : Promise.reject(new Error('emoji-map ' + r.status)))
+    .then(map => { emojiMap = map; return map; })
+    .catch(err => {
+      console.warn('[emoji] map failed — system emoji fallback', err);
+      emojiMap = { emojis: {} };
+      return emojiMap;
+    });
+  return emojiMapPromise;
+}
+
+async function getEmojiEntry (emoji) {
+  const map = await loadEmojiMap();
+  return map.emojis?.[emoji] || null;
+}
+
+async function loadEmojiAsset (emoji) {
+  if (assetCache.has(emoji)) return assetCache.get(emoji);
+  const entry = await getEmojiEntry(emoji);
+  const webp = entry?.webp || null;
+
+  if (!entry || !entry.hasLottie || !entry.file) {
+    const v = { text: null, webp };
+    assetCache.set(emoji, v);
+    return v;
   }
-  const el = document.createElement('div');
-  el.className = 'reaction';
-  el.textContent = emoji;
-  el.setAttribute('aria-hidden', 'true');
-  const p = reactionParams(id);
-  el.style.setProperty('--x', `${p.startX}%`);
-  el.style.setProperty('--rise', `${p.rise}px`);
-  el.style.setProperty('--sway', `${p.sway}px`);
-  el.style.setProperty('--rot', `${p.rot}deg`);
-  el.style.setProperty('--dur', `${p.dur}ms`);
-  overlay.appendChild(el);
-  const entry = { el, id };
-  state.reactionNodes.push(entry);
-  const cleanup = () => {
-    el.remove();
-    const idx = state.reactionNodes.indexOf(entry);
-    if (idx >= 0) state.reactionNodes.splice(idx, 1);
+
+  try {
+    const res = await fetch(LOTTIE_BASE + entry.file);
+    if (!res.ok) throw new Error(String(res.status));
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    // Guard against gzip-byte garbage or non-Lottie JSON: lottie-web would
+    // otherwise throw deep inside its parser or render a blank frame.
+    if (!parsed || !Array.isArray(parsed.layers) || typeof parsed.fr !== 'number') {
+      throw new Error('not a Lottie animation');
+    }
+    const v = { text, webp };
+    assetCache.set(emoji, v);
+    return v;
+  } catch (err) {
+    console.warn(`[emoji] asset failed for ${emoji}`, err);
+    const v = { text: null, webp };
+    assetCache.set(emoji, v);
+    return v;
+  }
+}
+
+// --- static thumbnails (generated once, cached in memory + localStorage) ---
+
+function readThumbStore () {
+  try { return JSON.parse(localStorage.getItem(THUMB_STORE_KEY) || '{}') || {}; }
+  catch { return {}; }
+}
+function writeThumbStore (store) {
+  try { localStorage.setItem(THUMB_STORE_KEY, JSON.stringify(store)); } catch {}
+}
+
+function renderThumbFromText (text) {
+  const lottie = getLottie();
+  if (!lottie) return null;
+  const holder = document.createElement('div');
+  holder.style.cssText =
+    `position:fixed;left:-9999px;top:0;width:${THUMB_SIZE}px;height:${THUMB_SIZE}px;pointer-events:none;`;
+  document.body.appendChild(holder);
+  let anim = null;
+  try {
+    anim = lottie.loadAnimation({
+      container: holder,
+      renderer: 'canvas',
+      loop: false,
+      autoplay: false,
+      animationData: JSON.parse(text),
+      rendererSettings: { clearCanvas: true, preserveAspectRatio: 'xMidYMid meet', progressiveLoad: false },
+    });
+    const total = anim.totalFrames || 1;
+    const frame = Math.max(0, Math.min(total - 1, Math.floor(total * THUMB_FRAME_RATIO)));
+    anim.goToAndStop(frame, true);
+
+    const src = holder.querySelector('canvas');
+    if (!src) return null;
+
+    const out = document.createElement('canvas');
+    out.width = out.height = THUMB_SIZE;
+    const ctx = out.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    const cw = src.width || 1, ch = src.height || 1;
+    const scale = Math.min(THUMB_SIZE / cw, THUMB_SIZE / ch);
+    const dw = Math.max(1, Math.round(cw * scale));
+    const dh = Math.max(1, Math.round(ch * scale));
+    ctx.drawImage(src, 0, 0, cw, ch, (THUMB_SIZE - dw) / 2, (THUMB_SIZE - dh) / 2, dw, dh);
+    return out.toDataURL('image/png');
+  } catch (err) {
+    console.warn('[emoji] thumbnail render failed', err);
+    return null;
+  } finally {
+    try { anim?.destroy(); } catch {}
+    holder.remove();
+  }
+}
+
+async function getThumb (emoji) {
+  if (thumbCache.has(emoji)) return thumbCache.get(emoji);
+
+  const store = readThumbStore();
+  if (store[emoji]) {
+    thumbCache.set(emoji, store[emoji]);
+    return store[emoji];
+  }
+
+  thumbQueue = thumbQueue.then(async () => {
+    if (thumbCache.has(emoji)) return;
+    const { text, webp } = await loadEmojiAsset(emoji);
+    if (text) {
+      const dataUrl = renderThumbFromText(text);
+      if (dataUrl) {
+        thumbCache.set(emoji, dataUrl);
+        const s = readThumbStore();
+        s[emoji] = dataUrl;
+        writeThumbStore(s);
+        return;
+      }
+    }
+    // No Lottie (🫀) or thumbnail render failed: Telegram's WebP is still
+    // Telegram art, not a system glyph. It's a short same-origin path, so
+    // no data-URL conversion is needed.
+    thumbCache.set(emoji, webp || null);
+  }).catch(() => { thumbCache.set(emoji, null); });
+
+  await thumbQueue;
+  return thumbCache.get(emoji) ?? null;
+}
+
+// --- picker cells -----------------------------------------------------------
+
+function setCellContent (host, emoji, thumb) {
+  // host is a .reaction-cell-inner span
+  if (thumb) {
+    if (host.dataset.kind === 'thumb' && host.firstChild?.src === thumb) return;
+    host.dataset.kind = 'thumb';
+    host.textContent = '';
+    const img = document.createElement('img');
+    img.alt = '';
+    img.draggable = false;
+    img.src = thumb;
+    host.appendChild(img);
+  } else if (host.dataset.kind !== 'glyph') {
+    host.dataset.kind = 'glyph';
+    host.textContent = emoji;
+  }
+}
+
+function hydrateHost (host, emoji, opts = {}) {
+  // Progressive: system glyph is already shown; upgrade to thumbnail when ready.
+  if (!thumbCache.has(emoji) && thumbStarted.has(emoji)) return;
+  const cached = thumbCache.get(emoji);
+  if (cached) { setCellContent(host, emoji, cached); return; }
+  if (thumbStarted.has(emoji)) return;
+  thumbStarted.add(emoji);
+  getThumb(emoji).then(thumb => {
+    if (thumb) {
+      setCellContent(host, emoji, thumb);
+    } else {
+      // Ensure the glyph is present (already is, but be explicit).
+      setCellContent(host, emoji, null);
+    }
+    if (opts.onUpgrade) opts.onUpgrade(thumb);
+  }).catch(() => {});
+}
+
+function stopPreview () {
+  if (!previewInstance) return;
+  const { anim, container, cell } = previewInstance;
+  previewInstance = null;
+  try { anim?.destroy(); } catch {}
+  container?.remove();
+  cell?.classList.remove('previewing');
+}
+
+async function startPreview (cell) {
+  if (previewInstance?.cell === cell) return;
+  stopPreview();
+  const emoji = cell._emoji;
+  const { text } = await loadEmojiAsset(emoji);
+  if (!text || previewInstance?.cell === cell) return;
+  const lottie = getLottie();
+  if (!lottie) return;
+
+  const holder = cell.querySelector('.reaction-cell-inner');
+  if (!holder) return;
+
+  const container = document.createElement('span');
+  container.className = 'reaction-preview';
+  container.setAttribute('aria-hidden', 'true');
+  cell.appendChild(container);          // in DOM before loadAnimation (sizing)
+
+  let anim = null;
+  try {
+    anim = lottie.loadAnimation({
+      container,
+      renderer: 'svg',
+      loop: true,
+      autoplay: true,
+      animationData: JSON.parse(text),
+      rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
+    });
+  } catch (err) {
+    container.remove();
+    return;
+  }
+  previewInstance = { anim, container, cell };
+  cell.classList.add('previewing');
+}
+
+function wireCell (cell) {
+  const emoji = cell._emoji;
+  let pressTimer = null;
+  let longPressed = false;
+
+  const clearPress = () => { clearTimeout(pressTimer); pressTimer = null; };
+
+  // Desktop: hover-to-preview after a short intent delay.
+  cell.addEventListener('pointerenter', e => {
+    if (e.pointerType !== 'mouse') return;
+    clearPress();
+    pressTimer = setTimeout(() => startPreview(cell), PREVIEW_HOVER_MS);
+  });
+  cell.addEventListener('pointerleave', e => {
+    if (e.pointerType !== 'mouse') return;
+    clearPress();
+    if (previewInstance?.cell === cell) stopPreview();
+  });
+
+  // Touch: press-and-hold to preview; release does not send.
+  cell.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse') return;
+    longPressed = false;
+    clearPress();
+    pressTimer = setTimeout(() => {
+      longPressed = true;
+      startPreview(cell);
+    }, PREVIEW_HOLD_MS);
+  });
+
+  const endPress = () => {
+    clearPress();
+    if (longPressed) {
+      suppressCellClick = true;
+      if (previewInstance?.cell === cell) stopPreview();
+      setTimeout(() => { suppressCellClick = false; }, 60);
+    }
   };
-  el.addEventListener('animationend', cleanup, { once: true });
-  setTimeout(cleanup, p.dur + 500);
+  cell.addEventListener('pointerup', endPress);
+  cell.addEventListener('pointercancel', endPress);
+
+  cell.addEventListener('blur', () => {
+    if (previewInstance?.cell === cell) stopPreview();
+  });
+
+  // Tap / click / Enter = send. Unchanged from the Android fix.
+  cell.addEventListener('click', e => {
+    if (suppressCellClick) { e.preventDefault(); e.stopPropagation(); return; }
+    userReact(emoji);
+    closeReactionPanel();
+  });
 }
 
-function userReact (emoji) {
-  if (!REACTIONS.includes(emoji)) return;
-  const t = performance.now();
-  if (t - state.lastReactionTime < REACTION_RATE_MS) return;
-  state.lastReactionTime = t;
-  const id = randomId();
-  state.seen.add(id);
-  renderReaction({ emoji, id });
-  if (state.transport) send({ type: 'reaction', emoji, sentAtUtc: now(), id });
-  addRecentReaction(emoji);
+function buildReactionGrid () {
+  const grid = $('reactionGrid');
+  grid.innerHTML = '';
+  REACTIONS.forEach((emoji, idx) => {
+    const cell = document.createElement('button');
+    cell.type = 'button';
+    cell.className = 'reaction-cell';
+    cell.dataset.idx = String(idx);
+    cell.setAttribute('aria-label', `Send ${emoji}`);
+    const inner = document.createElement('span');
+    inner.className = 'reaction-cell-inner';
+    inner.textContent = emoji;        // system glyph until thumbnail is ready
+    inner.dataset.kind = 'glyph';
+    cell.appendChild(inner);
+    cell._emoji = emoji;
+    wireCell(cell);
+    grid.appendChild(cell);
+  });
 }
 
-function onRemoteReaction (msg) {
-  if (!msg || typeof msg.emoji !== 'string' || typeof msg.id !== 'string') return;
-  if (!REACTIONS.includes(msg.emoji)) return;
-  if (state.seen.has(msg.id)) return;
-  state.seen.add(msg.id);
-  renderReaction({ emoji: msg.emoji, id: msg.id });
+function hydrateReactionThumbs () {
+  document.querySelectorAll('#reactionGrid .reaction-cell').forEach(cell => {
+    hydrateHost(cell.querySelector('.reaction-cell-inner'), cell._emoji);
+  });
 }
+
+// --- recent reactions (per-device, unchanged storage) ----------------------
 
 function getRecentReactions () {
   try {
@@ -1172,44 +1462,161 @@ function renderRecentReactions (list) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'reaction-recent-cell';
-    btn.textContent = emoji;
     btn.setAttribute('aria-label', `Send ${emoji}`);
+    const inner = document.createElement('span');
+    inner.className = 'reaction-cell-inner';
+    inner.textContent = emoji;
+    inner.dataset.kind = 'glyph';
+    btn.appendChild(inner);
     btn.addEventListener('click', () => { userReact(emoji); closeReactionPanel(); });
     container.appendChild(btn);
+    hydrateHost(inner, emoji);
   }
 }
 
-function buildReactionGrid () {
-  const grid = $('reactionGrid');
-  grid.innerHTML = '';
-  REACTIONS.forEach((emoji, idx) => {
-    const cell = document.createElement('button');
-    cell.type = 'button';
-    cell.className = 'reaction-cell';
-    cell.textContent = emoji;
-    cell.dataset.idx = String(idx);
-    cell.setAttribute('aria-label', `Send ${emoji}`);
-    cell.addEventListener('click', () => { userReact(emoji); closeReactionPanel(); });
-    grid.appendChild(cell);
-  });
+// --- send / receive ---------------------------------------------------------
+
+function userReact (emoji) {
+  if (!REACTIONS.includes(emoji)) return;
+  const t = performance.now();
+  if (t - state.lastReactionTime < REACTION_RATE_MS) return;
+  state.lastReactionTime = t;
+
+  const id = randomId();
+  state.seen.add(id);
+  renderReaction({ emoji, id });                 // optimistic local render
+  if (state.transport) send({ type: 'reaction', emoji, sentAtUtc: now(), id });
+  addRecentReaction(emoji);
 }
 
-// Position the panel above the button. On narrow screens, full width with margins.
+function onRemoteReaction (msg) {
+  if (!msg || typeof msg.emoji !== 'string' || typeof msg.id !== 'string') return;
+  if (!REACTIONS.includes(msg.emoji)) return;
+  if (state.seen.has(msg.id)) return;
+  state.seen.add(msg.id);
+  renderReaction({ emoji: msg.emoji, id: msg.id });
+}
+
+// --- floating overlay -------------------------------------------------------
+
+function spawnReaction (emoji, id) {
+  const overlay = $('reactionOverlay');
+  syncReactionOverlayZ();
+  const p = reactionParams(id);
+
+  // Total cap (15): drop the oldest entirely.
+  while (state.reactionNodes.length >= REACTION_MAX_CONCURRENT) {
+    state.reactionNodes[0].cleanup();
+  }
+  // Lottie cap (8): destroy the oldest animated instance early.
+  const animated = state.reactionNodes.filter(n => n.anim);
+  if (animated.length >= MAX_LOTTIE_REACTIONS) animated[0].cleanup();
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'reaction';
+  wrapper.setAttribute('aria-hidden', 'true');
+  wrapper.style.setProperty('--x', `${p.startX}%`);
+  wrapper.style.setProperty('--rise', `${p.rise}px`);
+  wrapper.style.setProperty('--sway', `${p.sway}px`);
+  wrapper.style.setProperty('--rot', `${p.rot}deg`);
+  wrapper.style.setProperty('--dur', `${p.dur}ms`);
+
+  // Fallback glyph is rendered immediately — the wrapper is never empty,
+  // even if the Lottie fetch is slow or fails.
+  const glyph = document.createElement('span');
+  glyph.className = 'reaction-glyph';
+  glyph.textContent = emoji;
+  wrapper.appendChild(glyph);
+  overlay.appendChild(wrapper);
+
+  const entry = { el: wrapper, id, emoji, anim: null, cleaned: false };
+  const cleanup = () => {
+    if (entry.cleaned) return;
+    entry.cleaned = true;
+    try { entry.anim?.destroy(); } catch {}
+    entry.anim = null;
+    wrapper.remove();
+    const i = state.reactionNodes.indexOf(entry);
+    if (i >= 0) state.reactionNodes.splice(i, 1);
+  };
+  entry.cleanup = cleanup;
+  state.reactionNodes.push(entry);
+
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  if (!reduced) {
+    loadEmojiAsset(emoji).then(({ text, webp }) => {
+      if (entry.cleaned) return;
+
+      if (text) {
+        const lottie = getLottie();
+        if (!lottie) return;
+
+        const holder = document.createElement('div');
+        holder.className = 'reaction-holder';
+        wrapper.appendChild(holder);
+
+        try {
+          entry.anim = lottie.loadAnimation({
+            container: holder,
+            renderer: 'svg',
+            loop: false,
+            autoplay: true,
+            animationData: JSON.parse(text),
+            rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
+          });
+          glyph.style.visibility = 'hidden';
+        } catch (err) {
+          holder.remove();
+        }
+        return;
+      }
+
+      // No Lottie (e.g. 🫀): Telegram WebP, same wrapper, same float timing.
+      if (webp) {
+        glyph.style.visibility = 'hidden';
+        const img = document.createElement('img');
+        img.src = webp;
+        img.alt = '';
+        img.draggable = false;
+        img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
+        wrapper.appendChild(img);
+      }
+      // Neither: the system glyph that is already in the wrapper stays visible.
+    }).catch(() => {});
+  } else {
+    // Reduced motion: static thumbnail (falls back to the glyph), CSS fade only.
+    getThumb(emoji).then(thumb => {
+      if (entry.cleaned || !thumb) return;
+      glyph.style.visibility = 'hidden';
+      const img = document.createElement('img');
+      img.src = thumb;
+      img.alt = '';
+      img.draggable = false;
+      img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
+      wrapper.appendChild(img);
+    }).catch(() => {});
+  }
+
+  wrapper.addEventListener('animationend', cleanup, { once: true });
+  setTimeout(cleanup, p.dur + 400);              // safety net (tab throttling)
+}
+
+// Kept name for the existing call sites in userReact / onRemoteReaction.
+function renderReaction ({ emoji, id }) {
+  spawnReaction(emoji, id);
+}
+
+// --- panel ------------------------------------------------------------------
+
 function positionReactionPanel () {
   const panel = $('reactionPanel');
   const btn = $('reactionBtn');
   if (!panel || !btn) return;
-
   const btnRect = btn.getBoundingClientRect();
   const appRect = $('app').getBoundingClientRect();
-
-  // Bottom edge: distance from viewport bottom to top of button + 8px gap
-  const bottom = Math.max(8, appRect.bottom - btnRect.top + 8);
-  panel.style.setProperty('--panel-bottom', `${bottom}px`);
-
-  // Right edge: only meaningful on desktop. On mobile CSS uses left/right: 8px.
-  const right = Math.max(8, appRect.right - btnRect.right);
-  panel.style.setProperty('--panel-right', `${right}px`);
+  panel.style.setProperty('--panel-bottom', `${Math.max(8, appRect.bottom - btnRect.top + 8)}px`);
+  panel.style.setProperty('--panel-right', `${Math.max(8, appRect.right - btnRect.right)}px`);
 }
 
 function outsideReactionPanelClick (e) {
@@ -1219,8 +1626,6 @@ function outsideReactionPanelClick (e) {
   closeReactionPanel();
 }
 
-// The fix: no automatic focus, no focusout auto-close.
-// Opened with `focusFirst: true` only from the R keyboard shortcut.
 function openReactionPanel (opts = {}) {
   const panel = $('reactionPanel');
   if (!panel.hidden) return;
@@ -1233,6 +1638,9 @@ function openReactionPanel (opts = {}) {
 
   document.addEventListener('pointerdown', outsideReactionPanelClick, true);
 
+  // Progressive art: cells already show system emoji; upgrade as assets land.
+  hydrateReactionThumbs();
+
   if (opts.focusFirst) {
     const first = panel.querySelector('.reaction-cell');
     if (first) first.focus();
@@ -1242,6 +1650,7 @@ function openReactionPanel (opts = {}) {
 function closeReactionPanel () {
   const panel = $('reactionPanel');
   if (!panel || panel.hidden) return;
+  stopPreview();
   panel.hidden = true;
   state.reactionPanelOpen = false;
   $('reactionBtn').setAttribute('aria-expanded', 'false');
@@ -1290,6 +1699,18 @@ function setupReactionPanelKeyboard () {
       cells[next].focus();
     }
   });
+}
+
+// --- init -------------------------------------------------------------------
+
+function initReactions () {
+  if (!getLottie()) {
+    console.warn('[emoji] vendor/lottie.min.js missing — reactions use system emoji.');
+  }
+  buildReactionGrid();
+  renderRecentReactions(getRecentReactions());
+  setupReactionPanelKeyboard();
+  loadEmojiMap();          // map only; no emoji JSON is fetched until the picker opens
 }
 
 // ---------------------------------------------------------------------------
@@ -1942,9 +2363,7 @@ function init () {
   bindAutoHide();
   bindDragAndDrop();
   bindVideoClick();
-  buildReactionGrid();
-  renderRecentReactions(getRecentReactions());
-  setupReactionPanelKeyboard();
+  initReactions();
 
   updatePlayUI();
   updateTimeUI();
