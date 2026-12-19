@@ -353,17 +353,12 @@ function onPeerFileInfo (msg) {
 
 function onRemoteSubtitle (msg) {
   if (typeof msg.text !== 'string' || !msg.text.length) return;
-  const cues = parseSrt(msg.text);
-  if (cues.length === 0) return;         // NEW: ignore empty SRT from peer
   state.srtText = msg.text;
-  state.subtitleCues = cues;
+  state.subtitleCues = parseSrt(msg.text);
   state.subtitleSource = 'srt';
   state.subtitleVisible = true;
-  state.activeEmbeddedTrack = -1;        // NEW: SRT overrides embedded
   applySubtitleState();
   updateSubtitleStatus();
-  updateOffsetUI();                      // NEW
-  renderSubtitleAt(video.currentTime);
   toast('Subtitles synced from peer');
 }
 
@@ -996,9 +991,11 @@ function renderSubtitleAt (currentTime) {
     if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
     return;
   }
-  // NEW: SRT offset applies only to SRT. Embedded cues are already in sync.
-  const offset = state.subtitleSource === 'srt' ? state.subtitleOffset : 0;
-  const t = currentTime + offset;
+  if (state.subtitleSource === 'embedded') {
+    if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
+    return;
+  }
+  const t = currentTime + state.subtitleOffset;
   const cue = findActiveCue(state.subtitleCues, t);
   if (!cue) {
     if (subtitleOverlay.innerHTML !== '') subtitleOverlay.innerHTML = '';
@@ -1012,8 +1009,7 @@ function applySubtitleState () {
   if (state.subtitleSource === 'embedded' && state.activeEmbeddedTrack >= 0) {
     const tracks = video.textTracks;
     for (let i = 0; i < tracks.length; i++) {
-      // NEW: 'hidden' parses cues without native rendering. We render via overlay.
-      tracks[i].mode = (i === state.activeEmbeddedTrack) ? 'hidden' : 'disabled';
+      tracks[i].mode = (i === state.activeEmbeddedTrack && state.subtitleVisible) ? 'showing' : 'disabled';
     }
   } else {
     for (let i = 0; i < video.textTracks.length; i++) video.textTracks[i].mode = 'disabled';
@@ -1027,22 +1023,10 @@ function updateSubtitleStatus () {
   if (state.subtitleSource === 'none') el.textContent = 'No subtitles loaded.';
   else if (state.subtitleSource === 'srt') el.textContent = `SRT loaded — ${state.subtitleCues.length} cues${state.subtitleVisible ? '' : ' (hidden)'}`;
   else if (state.subtitleSource === 'embedded') {
-    const found = state.embeddedTracks.find(t => t.index === state.activeEmbeddedTrack);
-    const name = found?.label || 'Embedded';
+    const name = state.embeddedTracks[state.activeEmbeddedTrack]?.label || 'Embedded';
     el.textContent = `Embedded: ${name}${state.subtitleVisible ? '' : ' (hidden)'}`;
   }
   $('ccBtn').classList.toggle('active', state.subtitleVisible && state.subtitleSource !== 'none');
-
-  // NEW: show source on the CC button tooltip / aria-label.
-  const ccBtn = $('ccBtn');
-  if (ccBtn) {
-    const srcLabel = state.subtitleSource === 'srt' ? 'SRT'
-      : state.subtitleSource === 'embedded' ? 'Embedded' : '';
-    ccBtn.title = srcLabel
-      ? `Subtitles: ${srcLabel}${state.subtitleVisible ? '' : ' (hidden)'}`
-      : 'Subtitles';
-    ccBtn.setAttribute('aria-label', srcLabel ? `Subtitles: ${srcLabel}` : 'Subtitles');
-  }
 }
 
 function scanEmbeddedTracks () {
@@ -1050,119 +1034,29 @@ function scanEmbeddedTracks () {
   const list = [];
   for (let i = 0; i < tracks.length; i++) {
     const t = tracks[i];
-    const kind = (t.kind || '').toLowerCase();
-    // NEW: only subtitles/captions — avoids chapters/metadata/descriptions.
-    if (kind !== 'subtitles' && kind !== 'captions') continue;
     list.push({ index: i, label: t.label || `Track ${i + 1}`, language: t.language || '' });
   }
   state.embeddedTracks = list;
-
   const section = $('embeddedTracksSection');
   const container = $('embeddedTracksList');
   if (!list.length) { section.hidden = true; return; }
   section.hidden = false;
   container.innerHTML = '';
-
   list.forEach(t => {
     const btn = document.createElement('button');
     btn.textContent = `${t.label}${t.language ? ` (${t.language})` : ''}`;
-    btn.addEventListener('click', async () => {
-      const track = video.textTracks[t.index];
-      if (!track) return;
-      const cues = await loadEmbeddedTrackCues(track);
-      if (!cues) { toast('This embedded track could not be decoded'); return; }
-      state.subtitleCues = cues;
+    btn.addEventListener('click', () => {
       state.subtitleSource = 'embedded';
       state.activeEmbeddedTrack = t.index;
       state.subtitleVisible = true;
-      state.srtText = null;  // explicit pick overrides any loaded SRT
+      state.srtText = null;
+      state.subtitleCues = [];
       applySubtitleState();
       updateSubtitleStatus();
-      updateOffsetUI();
-      renderSubtitleAt(video.currentTime);
       toast(`Using embedded track: ${t.label}`);
     });
     container.appendChild(btn);
   });
-}
-
-// ============================================================================
-// NEW: embedded subtitle auto-enable (local to the file, no sync traffic)
-// ============================================================================
-
-function pickBestEmbeddedTrack () {
-  const list = state.embeddedTracks;
-  if (!list.length) return null;
-
-  // Prefer a track whose srclang matches the browser UI language.
-  const userLang = (navigator.language || '').toLowerCase().split('-')[0];
-  if (userLang) {
-    const match = list.find(t =>
-      t.language && t.language.toLowerCase().split('-')[0] === userLang
-    );
-    if (match) return match;
-  }
-  // Otherwise first suitable track (dialog already filters to subtitle/caption).
-  return list[0];
-}
-
-async function loadEmbeddedTrackCues (track) {
-  // 'hidden' forces the browser to parse cues without natively rendering them.
-  // We render through the same custom overlay SRT uses, so styling matches.
-  if (track.mode !== 'hidden' && track.mode !== 'showing') {
-    track.mode = 'hidden';
-  }
-
-  // Wait for the parser to populate cues. Some codecs (ASS/SSA embedded in MP4)
-  // are never parsed by browsers — in that case cues stays empty and we bail.
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    if (track.cues && track.cues.length > 0) break;
-    await sleep(50);
-  }
-  if (!track.cues || track.cues.length === 0) return null;
-
-  const cues = [];
-  for (let i = 0; i < track.cues.length; i++) {
-    const c = track.cues[i];
-    if (typeof c.startTime === 'number' && typeof c.endTime === 'number' && c.text) {
-      cues.push({ start: c.startTime, end: c.endTime, text: String(c.text) });
-    }
-  }
-  return cues.length > 0 ? cues : null;
-}
-
-async function autoEnableEmbeddedTrack () {
-  if (state.srtText) return;                              // SRT has priority
-  if (state.subtitleSource === 'embedded') return;        // already on
-  if (!state.embeddedTracks.length) return;               // nothing to enable
-
-  const picked = pickBestEmbeddedTrack();
-  if (!picked) return;
-  const track = video.textTracks[picked.index];
-  if (!track) return;
-
-  const cues = await loadEmbeddedTrackCues(track);
-  if (!cues) {
-    // Graceful failure — unsupported codec or empty track. No UI breakage.
-    console.debug('[subtitles] embedded track unusable:', picked.label);
-    return;
-  }
-
-  state.subtitleCues = cues;
-  state.subtitleSource = 'embedded';
-  state.activeEmbeddedTrack = picked.index;
-  state.subtitleVisible = true;
-
-  // Keep the active track 'hidden' (parse but never render natively — we use
-  // our own overlay). Disable the rest.
-  for (let i = 0; i < video.textTracks.length; i++) {
-    video.textTracks[i].mode = (i === picked.index) ? 'hidden' : 'disabled';
-  }
-
-  updateSubtitleStatus();
-  updateOffsetUI();
-  renderSubtitleAt(video.currentTime);
 }
 
 function setSubtitleOffset (val) {
@@ -1173,16 +1067,7 @@ function setSubtitleOffset (val) {
 
 function updateOffsetUI () {
   const el = $('offsetValue');
-  const isEmbedded = state.subtitleSource === 'embedded';
-  const minus = $('offsetMinus');
-  const plus = $('offsetPlus');
-  if (minus) minus.disabled = isEmbedded;
-  if (plus) plus.disabled = isEmbedded;
-  if (el) {
-    el.textContent = isEmbedded
-      ? 'n/a'
-      : `${state.subtitleOffset >= 0 ? '+' : ''}${state.subtitleOffset.toFixed(1)}s`;
-  }
+  if (el) el.textContent = `${state.subtitleOffset >= 0 ? '+' : ''}${state.subtitleOffset.toFixed(1)}s`;
 }
 
 // ============================================================================
@@ -1593,49 +1478,6 @@ function bindAutoHide () {
   video.addEventListener('pause', () => { clearTimeout(chromeTimer); document.body.classList.remove('chrome-hidden'); });
 }
 
-// ============================================================================
-// NEW: mobile tap-to-reveal
-// When controls are hidden, the first tap on the video only reveals them.
-// When controls are visible, taps behave exactly as before (toggle play/pause).
-// Desktop (pointerType === 'mouse') is unaffected — hover already reveals
-// controls, and mouse clicks toggle as before.
-// ============================================================================
-
-let tapConsumedChrome = false;
-let tapResetTimer = null;
-
-function bindVideoClick () {
-  // Capture the chrome-hidden state at pointerdown, BEFORE the document-level
-  // pointerdown handler (showChrome) removes the class. Video's pointerdown
-  // fires first because it's the event target; document's fires during bubble.
-  video.addEventListener('pointerdown', e => {
-    tapConsumedChrome =
-      document.body.classList.contains('chrome-hidden') &&
-      e.pointerType !== 'mouse';  // mouse/hover users keep click-to-toggle
-    clearTimeout(tapResetTimer);
-    if (tapConsumedChrome) {
-      // Safety: if click never fires (pointercancel, gesture cancel), don't
-      // eat the next legitimate click.
-      tapResetTimer = setTimeout(() => { tapConsumedChrome = false; }, 500);
-    }
-  });
-
-  video.addEventListener('pointercancel', () => {
-    tapConsumedChrome = false;
-    clearTimeout(tapResetTimer);
-  });
-
-  video.addEventListener('click', () => {
-    if (tapConsumedChrome) {
-      // Tap was consumed by the reveal — do not toggle playback.
-      tapConsumedChrome = false;
-      clearTimeout(tapResetTimer);
-      return;
-    }
-    togglePlay();
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------
@@ -1732,17 +1574,7 @@ function bindVideoEvents () {
     }
   });
   video.addEventListener('error', () => { toast('Video error — this MP4 may use an unsupported codec'); });
-  // NOTE: video click handler removed — see bindVideoClick() (Fix 1).
-
-  // NEW: listen for text tracks added after load.
-  if (video.textTracks && video.textTracks.addEventListener) {
-    video.textTracks.addEventListener('addtrack', () => {
-      scanEmbeddedTracks();
-      if (state.subtitleSource === 'none' && !state.srtText) {
-        autoEnableEmbeddedTrack();
-      }
-    });
-  }
+  video.addEventListener('click', togglePlay);
 }
 
 function onLoadedMetadata () {
@@ -1751,7 +1583,6 @@ function onLoadedMetadata () {
   updatePlayUI();
   applyPendingRemote();
   scanEmbeddedTracks();
-  autoEnableEmbeddedTrack();     // NEW — enable first suitable embedded track
   updateSubtitleStatus();
   if (state.transport) {
     sendHello();
@@ -1864,24 +1695,17 @@ function bindControls () {
     const reader = new FileReader();
     reader.onload = () => {
       const text = String(reader.result || '');
-      const cues = parseSrt(text);
-      if (cues.length === 0) {
-        // NEW: empty/unparseable SRT — leave embedded (if any) in place.
-        toast('SRT appears empty or invalid');
-        return;
-      }
       state.srtText = text;
-      state.subtitleCues = cues;
+      state.subtitleCues = parseSrt(text);
       state.subtitleSource = 'srt';
       state.subtitleVisible = true;
       state.subtitleOffset = 0;
       state.activeEmbeddedTrack = -1;
       applySubtitleState();
       updateSubtitleStatus();
-      updateOffsetUI();     // NEW — stepper re-enables for SRT
       renderSubtitleAt(video.currentTime);
       if (state.peerCount > 0) send({ type: 'subtitle', text });
-      toast(`SRT loaded (${cues.length} cues)`);
+      toast(`SRT loaded (${state.subtitleCues.length} cues)`);
     };
     reader.onerror = () => toast('Could not read SRT');
     reader.readAsText(file);
@@ -2013,20 +1837,13 @@ function bindDragAndDrop () {
       const reader = new FileReader();
       reader.onload = () => {
         const text = String(reader.result || '');
-        const cues = parseSrt(text);
-        if (cues.length === 0) {
-          toast('SRT appears empty or invalid');
-          return;
-        }
         state.srtText = text;
-        state.subtitleCues = cues;
+        state.subtitleCues = parseSrt(text);
         state.subtitleSource = 'srt';
         state.subtitleVisible = true;
         state.subtitleOffset = 0;
-        state.activeEmbeddedTrack = -1;
         applySubtitleState();
         updateSubtitleStatus();
-        updateOffsetUI();      // NEW
         renderSubtitleAt(video.currentTime);
         if (state.peerCount > 0) send({ type: 'subtitle', text });
         toast('SRT loaded');
@@ -2082,7 +1899,6 @@ function init () {
   bindKeyboard();
   bindAutoHide();
   bindDragAndDrop();
-  bindVideoClick();
   buildReactionGrid();
   renderRecentReactions(getRecentReactions());
   setupReactionPanelKeyboard();
