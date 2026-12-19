@@ -54,17 +54,14 @@
       </div>
 
       <div id="controlRow">
-        <button id="skipBackBtn" class="text-icon-btn desktop-only" aria-label="Skip back 10 seconds">−10s</button>
-        
         <button id="playBtn" class="icon-btn" aria-label="Play">
           <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
           <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z" fill="currentColor"/></svg>
         </button>
 
+        <button id="skipBackBtn" class="text-icon-btn desktop-only" aria-label="Skip back 10 seconds">−10s</button>
         <button id="skipForwardBtn" class="text-icon-btn desktop-only" aria-label="Skip forward 10 seconds">+10s</button>
 
-        <div class="spacer"></div>
-        
         <div id="timeDisplay" class="desktop-only">
           <span id="currentTime">0:00</span>
           <span class="sep">/</span>
@@ -73,7 +70,7 @@
 
         <div class="spacer"></div>
 
-        <button id="muteBtn" class="icon-btn desktop-only" aria-label="Mute" hidden>
+        <button id="muteBtn" class="icon-btn desktop-only" aria-label="Mute">
           <svg class="icon-vol" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/>
             <path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -110,7 +107,7 @@
           </svg>
         </button>
 
-        <button id="shortcutsBtn" class="icon-btn desktop-only" aria-label="Keyboard shortcuts" hidden>
+        <button id="shortcutsBtn" class="icon-btn desktop-only" aria-label="Keyboard shortcuts">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
             <path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 14h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -228,7 +225,7 @@
     <label>Method
       <select id="transportSelect">
         <option value="mqtt-direct">MQTT direct — no WebRTC (default, best in Iran)</option>
-        <option value="manual-sdp" hidden>Manual SDP — serverless WebRTC (last resort)</option>
+        <option value="manual-sdp">Manual SDP — serverless WebRTC (last resort)</option>
       </select>
     </label>
     <label>Room code
@@ -248,7 +245,7 @@
         <textarea id="customRelays" rows="4" spellcheck="false"
           placeholder="wss://broker.emqx.io:8084/mqtt&#10;wss://broker.hivemq.com:8001"></textarea>
       </label>
-      <p class="sub-note" hidden>Tried top to bottom. Leave empty to use the built-in list. See the README for how to find and test a broker.</p>
+      <p class="sub-note">Tried top to bottom. Leave empty to use the built-in list. See the README for how to find and test a broker.</p>
     </details>
 
     <details id="manualPanel" class="advanced" hidden>
@@ -272,7 +269,7 @@
 
     <div id="connectionStatus" class="conn-status">Disconnected</div>
 
-    <details class="advanced" hidden>
+    <details class="advanced">
       <summary>Help</summary>
       <div class="help-body">
         <p><b>MQTT direct</b> is the default and works without WebRTC. It connects both devices to a public MQTT-over-WebSocket broker. If the first broker is down, the app tries the next automatically.</p>
