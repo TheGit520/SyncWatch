@@ -72,6 +72,7 @@ button { cursor: pointer; touch-action: manipulation; }
   height: 100%;
   object-fit: contain;
   background: #000;
+  touch-action: manipulation;   /* NEW — prevents tap delay / double-tap zoom */
 }
 
 /* ============================ Empty state ============================ */
